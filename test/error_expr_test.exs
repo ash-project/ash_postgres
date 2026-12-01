@@ -4,7 +4,7 @@
 
 defmodule AshPostgres.ErrorExprTest do
   use AshPostgres.RepoCase, async: false
-  alias AshPostgres.Test.Post
+  alias AshPostgres.Test.{Organization, Post, User}
 
   require Ash.Query
   import Ash.Expr
@@ -86,5 +86,32 @@ defmodule AshPostgres.ErrorExprTest do
 
     # The connection is still usable afterwards rather than left in an aborted-transaction state.
     assert Ash.count!(Post) == 1
+  end
+
+  # A refused read with `authorize_with: :error` raises in Postgres, which the data layer returns
+  # as `{:error, :no_rollback, error}`. The page count must turn that into an error instead of
+  # raising. The count only runs before the rows query when it can't run in a task (inside a
+  # transaction, or with async disabled), so async is disabled to make that ordering deterministic.
+  test "a refused count-paginated read with authorize_with: :error returns Forbidden" do
+    previous = Application.get_env(:ash, :disable_async?)
+    Application.put_env(:ash, :disable_async?, true)
+    on_exit(fn -> Application.put_env(:ash, :disable_async?, previous) end)
+
+    organization = Ash.create!(Organization, %{name: "mine"})
+    not_my_organization = Ash.create!(Organization, %{name: "not mine"})
+    user = Ash.create!(User, %{organization_id: organization.id})
+    Ash.create!(Post, %{organization_id: not_my_organization.id})
+
+    for count? <- [false, true] do
+      assert {:error, %Ash.Error.Forbidden{}} =
+               Post
+               |> Ash.Query.for_read(:paginated)
+               |> Ash.read(
+                 actor: user,
+                 authorize?: true,
+                 authorize_with: :error,
+                 page: [limit: 1, count: count?]
+               )
+    end
   end
 end

@@ -2180,6 +2180,42 @@ defmodule AshSql.AggregateTest do
                |> Ash.count!()
     end
 
+    test "query level aggregates with an offset and no limit apply the offset" do
+      for score <- 1..3 do
+        Post
+        |> Ash.Changeset.for_create(:create, %{title: "foo", score: score})
+        |> Ash.create!()
+      end
+
+      assert 2 = Post |> Ash.Query.offset(1) |> Ash.count!()
+      assert 0 = Post |> Ash.Query.offset(5) |> Ash.count!()
+      assert 5 = Post |> Ash.Query.sort(score: :asc) |> Ash.Query.offset(1) |> Ash.sum!(:score)
+      assert 3 = Post |> Ash.Query.sort(score: :desc) |> Ash.Query.offset(1) |> Ash.sum!(:score)
+
+      assert %{count: 2} =
+               Post
+               |> Ash.Query.offset(1)
+               |> Ash.read!(action: :paginated, page: [limit: 1, count: true])
+    end
+
+    test "query level aggregates with a sort and a limit aggregate over the sorted rows" do
+      for score <- 1..3 do
+        Post
+        |> Ash.Changeset.for_create(:create, %{title: "foo", score: score})
+        |> Ash.create!()
+      end
+
+      assert 5 = Post |> Ash.Query.sort(score: :desc) |> Ash.Query.limit(2) |> Ash.sum!(:score)
+      assert 3 = Post |> Ash.Query.sort(score: :asc) |> Ash.Query.limit(2) |> Ash.sum!(:score)
+
+      assert 2 =
+               Post
+               |> Ash.Query.sort(score: :desc)
+               |> Ash.Query.limit(1)
+               |> Ash.Query.offset(1)
+               |> Ash.max!(:score)
+    end
+
     test "a count can filter independently of the query" do
       assert {:ok, %{count: 0, count2: 0}} =
                Post
