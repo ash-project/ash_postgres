@@ -1392,6 +1392,38 @@ defmodule AshPostgres.TemporalTest do
                ["gold", 6, ~U[2026-03-01 00:00:00.000000Z]]
              ] = seats_timeline(1)
     end
+
+    test "update_many splits the version valid now, and leaves the earlier ones alone" do
+      TemporalTestRepo.query!("""
+      INSERT INTO subscription (id, tier, tier_id, valid_at) VALUES
+        (180, 'old',     NULL, tstzrange('2020-01-01','2021-01-01','[)')),
+        (180, 'current', NULL, tstzrange('2021-01-01', NULL, '[)')),
+        (181, 'old',     NULL, tstzrange('2020-01-01','2021-01-01','[)')),
+        (181, 'current', NULL, tstzrange('2021-01-01', NULL, '[)'))
+      """)
+
+      subscriptions = Subscription |> Ash.Query.filter(id in [180, 181]) |> Ash.read!()
+
+      assert %Ash.BulkResult{status: :success, records: records} =
+               Ash.update_many(
+                 Enum.map(subscriptions, &{&1, %{tier: "new"}}),
+                 Subscription,
+                 :change_tier,
+                 return_records?: true
+               )
+
+      assert [180, 181] = records |> Enum.map(& &1.id) |> Enum.sort()
+
+      for record <- records do
+        split = record.valid_at.lower
+
+        assert [
+                 ["old", ~U[2020-01-01 00:00:00.000000Z], ~U[2021-01-01 00:00:00.000000Z]],
+                 ["current", ~U[2021-01-01 00:00:00.000000Z], ^split],
+                 ["new", ^split, nil]
+               ] = subscription_timeline(record.id)
+      end
+    end
   end
 
   describe "bulk_destroy" do

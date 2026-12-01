@@ -706,8 +706,11 @@ defmodule AshPostgres.DataLayer do
   def can?(resource, :update_many) do
     # `update_many` is implemented with a single SQL MERGE, which (with RETURNING + merge_action)
     # requires PostgreSQL 17, and the same tenant-management restriction as `update_query`.
+    # The MERGE matches rows on the primary key alone, which every version of a temporal record
+    # shares, so a temporal resource is left to `Ash.bulk_update`.
     AshPostgres.DataLayer.Info.pg_version_matches?(resource, ">= 17.0.0") &&
-      !AshPostgres.DataLayer.Info.manage_tenant_update?(resource)
+      !AshPostgres.DataLayer.Info.manage_tenant_update?(resource) &&
+      !Ash.Resource.Info.temporal?(resource)
   end
 
   def can?(_, {:lock, :for_update}), do: true
