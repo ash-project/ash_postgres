@@ -1999,7 +1999,7 @@ defmodule AshPostgres.DataLayer do
                       Map.delete(query, :__ash_bindings__),
                       resource,
                       temporal_portion(query, changeset),
-                      repo_opts[:prefix]
+                      repo_opts
                     )
                   else
                     repo.update_all(
@@ -2540,7 +2540,7 @@ defmodule AshPostgres.DataLayer do
                   query,
                   resource,
                   temporal_portion(query, changeset),
-                  repo_opts[:prefix]
+                  repo_opts
                 )
               else
                 repo.delete_all(
@@ -2628,10 +2628,8 @@ defmodule AshPostgres.DataLayer do
       keys = options[:upsert_keys] || Ash.Resource.Info.primary_key(resource)
 
       try do
-        prefix =
-          AshSql.repo_opts(repo, AshPostgres.SqlImplementation, nil, options[:tenant], resource)[
-            :prefix
-          ]
+        repo_opts =
+          AshSql.repo_opts(repo, AshPostgres.SqlImplementation, nil, options[:tenant], resource)
 
         AshPostgres.Temporal.upsert_all(
           repo,
@@ -2639,7 +2637,7 @@ defmodule AshPostgres.DataLayer do
           changesets,
           keys,
           options[:upsert_fields],
-          prefix
+          repo_opts
         )
       rescue
         e ->
@@ -4850,7 +4848,7 @@ defmodule AshPostgres.DataLayer do
                   query,
                   resource,
                   portion,
-                  repo_opts[:prefix]
+                  repo_opts
                 )
               else
                 repo.delete_all(
