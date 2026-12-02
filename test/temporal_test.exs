@@ -1939,4 +1939,68 @@ defmodule AshPostgres.TemporalTest do
       assert [["basic", _, @mar1], ["pro", @mar1, nil]] = scoped_timeline(1)
     end
   end
+
+  describe "writes honor the action timeout" do
+    # A checkout deadline can close the connection or cancel the running statement.
+    @timeout_error ~r/\(DBConnection\.ConnectionError\)|\(query_canceled\)/
+
+    setup do
+      previous = Application.fetch_env(:ash, :disable_async?)
+
+      # The test repos set `prefer_transaction?: false`, so Ash opens no transaction with the
+      # timeout and the only bound on the statement is the timeout passed to the Repo call.
+      # Let the repo enforce the timeout without Ash awaiting a task.
+      Application.put_env(:ash, :disable_async?, true)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:ash, :disable_async?, value)
+          :error -> Application.delete_env(:ash, :disable_async?)
+        end
+      end)
+    end
+
+    test "a non-temporal destroy" do
+      interest = Ash.create!(AshPostgres.Test.Interest, %{name: "slow"})
+
+      assert {:error, error} =
+               interest
+               |> Ash.Changeset.for_destroy(:destroy)
+               |> slow_filter()
+               |> Ash.destroy(timeout: 100)
+
+      assert Exception.message(error) =~ @timeout_error
+    end
+
+    test "a temporal destroy" do
+      member = Ash.create!(Member, %{id: 1, email: "slow@example.com"}, as_of: @jan15)
+
+      assert {:error, error} =
+               member
+               |> Ash.Changeset.for_destroy(:destroy, %{}, as_of: @mar1)
+               |> slow_filter()
+               |> Ash.destroy(timeout: 100)
+
+      assert Exception.message(error) =~ @timeout_error
+    end
+
+    test "a temporal update" do
+      [gold] = Subscription |> Ash.Query.filter(id == 1) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+
+      assert {:error, error} =
+               gold
+               |> Ash.Changeset.for_update(:change_tier_nonatomic, %{tier: "pro"}, as_of: @mar1)
+               |> slow_filter()
+               |> Ash.update(timeout: 100, atomic_upgrade?: false)
+
+      assert Exception.message(error) =~ @timeout_error
+    end
+
+    defp slow_filter(changeset) do
+      Ash.Changeset.filter(
+        changeset,
+        Ash.Expr.expr(fragment("(SELECT true FROM pg_sleep(?))", 0.5))
+      )
+    end
+  end
 end
