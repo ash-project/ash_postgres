@@ -323,4 +323,50 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest do
                [Ecto.UUID.dump!(organization.id)]
              ).rows
   end
+
+  test "relates_to_actor_via policy authorizes an atomic bulk update" do
+    organization = Ash.create!(Organization, %{name: "before"}, authorize?: false)
+    user = Ash.create!(User, %{name: "related user"}, authorize?: false)
+
+    Ash.create!(
+      UserOrganisation,
+      %{organization_id: organization.id, user_id: user.id, role: "member"},
+      authorize?: false
+    )
+
+    assert %Ash.BulkResult{status: :success, records: [%Organization{name: "after"}]} =
+             Ash.bulk_update([organization], :update_related, %{name: "after"},
+               actor: user,
+               authorize?: true,
+               strategy: :atomic,
+               return_records?: true,
+               return_errors?: true
+             )
+
+    assert [["after"]] =
+             AshPostgres.TestRepo.query!(
+               "SELECT name FROM issue_2275_organizations WHERE id = $1",
+               [Ecto.UUID.dump!(organization.id)]
+             ).rows
+  end
+
+  test "relates_to_actor_via policy filters an unauthorized atomic bulk update" do
+    organization = Ash.create!(Organization, %{name: "before"}, authorize?: false)
+    outsider = Ash.create!(User, %{name: "outsider"}, authorize?: false)
+
+    assert %Ash.BulkResult{status: :success, records: []} =
+             Ash.bulk_update([organization], :update_related, %{name: "should not update"},
+               actor: outsider,
+               authorize?: true,
+               strategy: :atomic,
+               return_records?: true,
+               return_errors?: true
+             )
+
+    assert [["before"]] =
+             AshPostgres.TestRepo.query!(
+               "SELECT name FROM issue_2275_organizations WHERE id = $1",
+               [Ecto.UUID.dump!(organization.id)]
+             ).rows
+  end
 end
