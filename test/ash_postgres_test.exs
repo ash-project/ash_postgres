@@ -6,6 +6,94 @@ defmodule AshPostgresTest do
   use AshPostgres.RepoCase, async: false
   import ExUnit.CaptureLog
 
+  # True for a held post. It can only be decided against the records.
+  defmodule Held do
+    @moduledoc false
+    use Ash.Policy.Check
+
+    def describe(_), do: "the post is held"
+    def strict_check(_actor, _authorizer, _opts), do: {:ok, :unknown}
+
+    def check(_actor, records, _authorizer, _opts),
+      do: Enum.filter(records, &(&1.title == "held"))
+  end
+
+  defmodule NotHeld do
+    @moduledoc false
+    use Ash.Policy.Check
+
+    def describe(_), do: "the post is not held"
+    def strict_check(_actor, _authorizer, _opts), do: {:ok, :unknown}
+
+    def check(_actor, records, _authorizer, _opts),
+      do: Enum.reject(records, &(&1.title == "held"))
+  end
+
+  defmodule RuntimeCheckDomain do
+    @moduledoc false
+    use Ash.Domain, validate_config_inclusion?: false
+
+    resources do
+      allow_unregistered?(true)
+    end
+  end
+
+  # A held post may not be changed or deleted, written two ways.
+  defmodule RuntimeCheckPost do
+    @moduledoc false
+    use Ash.Resource,
+      domain: AshPostgresTest.RuntimeCheckDomain,
+      data_layer: AshPostgres.DataLayer,
+      authorizers: [Ash.Policy.Authorizer]
+
+    postgres do
+      table("posts")
+      repo(AshPostgres.TestRepo)
+      migrate?(false)
+    end
+
+    actions do
+      defaults([:read, create: [:title]])
+
+      for name <- [:forbid_if_held, :authorize_if_not_held] do
+        update name do
+          accept([:title])
+          require_atomic?(false)
+        end
+
+        destroy :"#{name}_destroy" do
+          require_atomic?(false)
+        end
+      end
+    end
+
+    attributes do
+      uuid_primary_key(:id, writable?: true)
+
+      attribute(:title, :string) do
+        public?(true)
+        source(:title_column)
+      end
+    end
+
+    policies do
+      policy action_type([:read, :create]) do
+        authorize_if(always())
+      end
+
+      policy action([:forbid_if_held, :forbid_if_held_destroy]) do
+        access_type(:runtime)
+        forbid_if(Held)
+        authorize_if(always())
+      end
+
+      policy action([:authorize_if_not_held, :authorize_if_not_held_destroy]) do
+        access_type(:runtime)
+        authorize_if(NotHeld)
+      end
+    end
+  end
+
   test "transaction metadata is given to on_transaction_begin" do
     AshPostgres.Test.Post
     |> Ash.Changeset.for_create(:create, %{title: "title"})
@@ -46,6 +134,35 @@ defmodule AshPostgresTest do
         actor: nil
       )
       |> Map.get(:title)
+    end
+  end
+
+  # ETS and Mnesia return every attribute whatever is selected, so only a SQL
+  # data layer shows whether `check/4` is given the whole record.
+  for action <- [:forbid_if_held, :authorize_if_not_held] do
+    describe "a runtime check on #{action}" do
+      setup do
+        open = Ash.create!(RuntimeCheckPost, %{title: "open"}, authorize?: false)
+        held = Ash.create!(RuntimeCheckPost, %{title: "held"}, authorize?: false)
+        %{open: open, held: held, actor: %{id: 1}}
+      end
+
+      test "forbids updating the held post and allows the open one", ctx do
+        update = &Ash.update(&1, %{title: "changed"}, action: unquote(action), actor: ctx.actor)
+
+        assert {:error, %Ash.Error.Forbidden{}} = update.(ctx.held)
+        assert {:ok, _} = update.(ctx.open)
+      end
+
+      test "forbids destroying the held post and allows the open one", ctx do
+        destroy = &Ash.destroy(&1, action: :"#{unquote(action)}_destroy", actor: ctx.actor)
+
+        assert {:error, %Ash.Error.Forbidden{}} = destroy.(ctx.held)
+        assert :ok = destroy.(ctx.open)
+
+        assert ["held"] ==
+                 RuntimeCheckPost |> Ash.read!(authorize?: false) |> Enum.map(& &1.title)
+      end
     end
   end
 
