@@ -70,6 +70,63 @@ defmodule AshPostgres.CalculationTest do
              Ash.Expr.eval!(Ash.Expr.expr(start_of_day(now(), "EST")))
   end
 
+  describe "start_of_day/2 with a time zone" do
+    # 02:00 UTC on 16 June is 22:00 on 15 June in New York (UTC-4 in June), so the
+    # day that instant falls in starts, in New York, at 04:00 UTC on 15 June.
+    @instant ~U[2026-06-16 02:00:00.000000Z]
+    @start_of_day ~U[2026-06-15 04:00:00Z]
+
+    setup do
+      # `created_at` is a `timestamp` column and `datetime` a `timestamptz` column.
+      Ash.Seed.seed!(Post, %{title: "America/New_York", created_at: @instant, datetime: @instant})
+      :ok
+    end
+
+    defp start_of_day_in_sql(query \\ Post, expr) do
+      query
+      |> Ash.Query.calculate(:start, :utc_datetime, expr)
+      |> Ash.read_one!()
+      |> then(& &1.calculations.start)
+    end
+
+    test "a timestamptz column and a literal zone" do
+      assert @start_of_day ==
+               start_of_day_in_sql(expr(start_of_day(datetime, "America/New_York")))
+    end
+
+    test "a timestamp column and a literal zone" do
+      assert @start_of_day ==
+               start_of_day_in_sql(expr(start_of_day(created_at, "America/New_York")))
+    end
+
+    test "a column and a zone from another column" do
+      assert @start_of_day == start_of_day_in_sql(expr(start_of_day(datetime, title)))
+    end
+
+    test "now() and a zone from a column" do
+      assert @start_of_day ==
+               Post
+               |> Ash.Query.as_of(@instant)
+               |> start_of_day_in_sql(expr(start_of_day(now(), title)))
+    end
+
+    test "now() and a literal zone" do
+      # The `if` keeps a column in the expression, so that it is sent to Postgres
+      # rather than evaluated in Elixir.
+      expr = expr(if is_nil(id), do: now(), else: start_of_day(now(), "America/New_York"))
+
+      assert @start_of_day == Post |> Ash.Query.as_of(@instant) |> start_of_day_in_sql(expr)
+    end
+
+    test "a date and a zone from a column" do
+      assert @start_of_day == start_of_day_in_sql(expr(start_of_day(^~D[2026-06-15], title)))
+    end
+
+    test "Ash evaluates the same expression correctly in Elixir" do
+      assert @start_of_day == Ash.Expr.eval!(expr(start_of_day(^@instant, "America/New_York")))
+    end
+  end
+
   @tag :regression
   test "an expression calculation that requires a left join & distinct doesn't raise errors on out of order params" do
     post =
