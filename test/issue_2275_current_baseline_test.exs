@@ -59,6 +59,8 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest.UserOrganisation do
 end
 
 defmodule AshPostgres.Issue2275CurrentBaselineTest.Organization do
+  @moduledoc false
+
   use Ash.Resource,
     domain: AshPostgres.Issue2275CurrentBaselineTest.Domain,
     data_layer: AshPostgres.DataLayer,
@@ -72,6 +74,10 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest.Organization do
   actions do
     default_accept(:*)
     defaults([:create, :read, :update, :destroy])
+
+    update :update_related do
+      accept([:name])
+    end
   end
 
   policies do
@@ -84,8 +90,11 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest.Organization do
           )
         )
       )
+    end
 
+    policy action(:update_related) do
       forbid_unless(relates_to_actor_via([:user_organisation, :user]))
+      authorize_if(always())
     end
   end
 
@@ -118,11 +127,17 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest.Domain do
 end
 
 defmodule AshPostgres.Issue2275CurrentBaselineTest do
+  @moduledoc false
+
   use AshPostgres.RepoCase, async: false
 
   alias AshPostgres.Issue2275CurrentBaselineTest.{Organization, User, UserOrganisation}
 
-  test "reporter-shaped policy authorizes an atomic update" do
+  setup do
+    # Drop first so a failed test cannot leave the temporary table behind for
+    # the next run.
+    AshPostgres.TestRepo.query!("DROP TABLE IF EXISTS issue_2275_user_organisations")
+
     AshPostgres.TestRepo.query!("""
     CREATE TABLE issue_2275_user_organisations (
       id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -133,6 +148,10 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest do
     )
     """)
 
+    :ok
+  end
+
+  test "reporter-shaped exists policy authorizes an atomic update" do
     organization = Ash.create!(Organization, %{name: "before"}, authorize?: false)
     user = Ash.create!(User, %{name: "admin"}, authorize?: false)
 
@@ -142,8 +161,110 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest do
       authorize?: false
     )
 
-    assert {:ok, %{name: "after"}} = Ash.update(organization, %{name: "after"}, actor: user)
+    assert {:ok, %{name: "after"}} =
+             Ash.update(organization, %{name: "after"}, actor: user, authorize?: true)
+  end
 
-    AshPostgres.TestRepo.query!("DROP TABLE IF EXISTS issue_2275_user_organisations")
+  test "exists policy rejects a non-admin and an archived admin" do
+    organization = Ash.create!(Organization, %{name: "before"}, authorize?: false)
+    member = Ash.create!(User, %{name: "member"}, authorize?: false)
+    archived_admin = Ash.create!(User, %{name: "archived admin"}, authorize?: false)
+
+    Ash.create!(
+      UserOrganisation,
+      %{organization_id: organization.id, user_id: member.id, role: "member"},
+      authorize?: false
+    )
+
+    Ash.create!(
+      UserOrganisation,
+      %{
+        organization_id: organization.id,
+        user_id: archived_admin.id,
+        role: "admin",
+        archived_at: DateTime.utc_now()
+      },
+      authorize?: false
+    )
+
+    assert {:error, %Ash.Error.Forbidden{}} =
+             Ash.update(organization, %{name: "member update"},
+               actor: member,
+               authorize?: true
+             )
+
+    assert {:error, %Ash.Error.Forbidden{}} =
+             Ash.update(organization, %{name: "archived update"},
+               actor: archived_admin,
+               authorize?: true
+             )
+  end
+
+  test "relates_to_actor_via policy authorizes an active relationship" do
+    organization = Ash.create!(Organization, %{name: "before"}, authorize?: false)
+    user = Ash.create!(User, %{name: "related user"}, authorize?: false)
+
+    Ash.create!(
+      UserOrganisation,
+      %{organization_id: organization.id, user_id: user.id, role: "member"},
+      authorize?: false
+    )
+
+    assert {:ok, %{name: "after"}} =
+             Ash.update(organization, %{name: "after"},
+               action: :update_related,
+               actor: user,
+               authorize?: true
+             )
+  end
+
+  test "relates_to_actor_via policy rejects an outsider and an archived relationship" do
+    organization = Ash.create!(Organization, %{name: "before"}, authorize?: false)
+    outsider = Ash.create!(User, %{name: "outsider"}, authorize?: false)
+    archived_user = Ash.create!(User, %{name: "archived user"}, authorize?: false)
+
+    Ash.create!(
+      UserOrganisation,
+      %{
+        organization_id: organization.id,
+        user_id: archived_user.id,
+        role: "member",
+        archived_at: DateTime.utc_now()
+      },
+      authorize?: false
+    )
+
+    assert {:error, %Ash.Error.Forbidden{}} =
+             Ash.update(organization, %{name: "outsider update"},
+               action: :update_related,
+               actor: outsider,
+               authorize?: true
+             )
+
+    assert {:error, %Ash.Error.Forbidden{}} =
+             Ash.update(organization, %{name: "archived update"},
+               action: :update_related,
+               actor: archived_user,
+               authorize?: true
+             )
+  end
+
+  test "exists policy authorizes an atomic bulk update" do
+    organization = Ash.create!(Organization, %{name: "before"}, authorize?: false)
+    user = Ash.create!(User, %{name: "admin"}, authorize?: false)
+
+    Ash.create!(
+      UserOrganisation,
+      %{organization_id: organization.id, user_id: user.id, role: "admin"},
+      authorize?: false
+    )
+
+    assert %Ash.BulkResult{status: :success} =
+             Ash.bulk_update([organization], :update, %{name: "after"},
+               actor: user,
+               authorize?: true,
+               strategy: :atomic,
+               return_errors?: true
+             )
   end
 end
