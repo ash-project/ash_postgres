@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshPostgres.Issue2275CurrentBaselineTest.User do
+  @moduledoc false
+
   use Ash.Resource,
     domain: AshPostgres.Issue2275CurrentBaselineTest.Domain,
     data_layer: AshPostgres.DataLayer
@@ -18,12 +20,14 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest.User do
   end
 
   postgres do
-    table("users")
+    table("issue_2275_users")
     repo(AshPostgres.TestRepo)
   end
 end
 
 defmodule AshPostgres.Issue2275CurrentBaselineTest.UserOrganisation do
+  @moduledoc false
+
   use Ash.Resource,
     domain: AshPostgres.Issue2275CurrentBaselineTest.Domain,
     data_layer: AshPostgres.DataLayer
@@ -111,12 +115,14 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest.Organization do
   end
 
   postgres do
-    table("orgs")
+    table("issue_2275_organizations")
     repo(AshPostgres.TestRepo)
   end
 end
 
 defmodule AshPostgres.Issue2275CurrentBaselineTest.Domain do
+  @moduledoc false
+
   use Ash.Domain
 
   resources do
@@ -127,6 +133,7 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest.Domain do
 end
 
 defmodule AshPostgres.Issue2275CurrentBaselineTest do
+  # Baseline: passing means the reported policy/update error did not occur.
   @moduledoc false
 
   use AshPostgres.RepoCase, async: false
@@ -137,6 +144,22 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest do
     # Drop first so a failed test cannot leave the temporary table behind for
     # the next run.
     AshPostgres.TestRepo.query!("DROP TABLE IF EXISTS issue_2275_user_organisations")
+    AshPostgres.TestRepo.query!("DROP TABLE IF EXISTS issue_2275_users")
+    AshPostgres.TestRepo.query!("DROP TABLE IF EXISTS issue_2275_organizations")
+
+    AshPostgres.TestRepo.query!("""
+    CREATE TABLE issue_2275_users (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      name text
+    )
+    """)
+
+    AshPostgres.TestRepo.query!("""
+    CREATE TABLE issue_2275_organizations (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      name text
+    )
+    """)
 
     AshPostgres.TestRepo.query!("""
     CREATE TABLE issue_2275_user_organisations (
@@ -259,12 +282,45 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest do
       authorize?: false
     )
 
-    assert %Ash.BulkResult{status: :success} =
+    assert %Ash.BulkResult{status: :success, records: [%Organization{name: "after"}]} =
              Ash.bulk_update([organization], :update, %{name: "after"},
                actor: user,
                authorize?: true,
                strategy: :atomic,
+               return_records?: true,
                return_errors?: true
              )
+
+    assert [["after"]] =
+             AshPostgres.TestRepo.query!(
+               "SELECT name FROM issue_2275_organizations WHERE id = $1",
+               [Ecto.UUID.dump!(organization.id)]
+             ).rows
+  end
+
+  test "exists policy filters an unauthorized atomic bulk update" do
+    organization = Ash.create!(Organization, %{name: "before"}, authorize?: false)
+    member = Ash.create!(User, %{name: "member"}, authorize?: false)
+
+    Ash.create!(
+      UserOrganisation,
+      %{organization_id: organization.id, user_id: member.id, role: "member"},
+      authorize?: false
+    )
+
+    assert %Ash.BulkResult{status: :success, records: []} =
+             Ash.bulk_update([organization], :update, %{name: "should not update"},
+               actor: member,
+               authorize?: true,
+               strategy: :atomic,
+               return_records?: true,
+               return_errors?: true
+             )
+
+    assert [["before"]] =
+             AshPostgres.TestRepo.query!(
+               "SELECT name FROM issue_2275_organizations WHERE id = $1",
+               [Ecto.UUID.dump!(organization.id)]
+             ).rows
   end
 end
