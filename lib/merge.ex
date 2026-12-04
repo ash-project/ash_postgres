@@ -191,10 +191,7 @@ defmodule AshPostgres.Merge do
         Map.merge(attr_values, synthetic_values)
       end)
 
-    {values_sql, values_params} =
-      Ecto.Adapters.SQL.to_sql(:all, repo, from(v in values(rows, types)), counter: 0)
-
-    {values_sql, values_params}
+    repo.to_sql(:all, from(v in values(rows, types)), counter: 0)
   end
 
   defp source_columns(resource, fields) do
@@ -276,7 +273,7 @@ defmodule AshPostgres.Merge do
     do: {" WHEN MATCHED THEN DO NOTHING", [], nil}
 
   defp build_when_matched(repo, %Ecto.Query{} = set_query, cond_sql, counter) do
-    {sql, params} = Ecto.Adapters.SQL.to_sql(:update_all, repo, set_query, counter: counter)
+    {sql, params} = repo.to_sql(:update_all, set_query, counter: counter)
     {target_alias, set_clause} = extract_set_clause(sql)
 
     cond_part = if cond_sql, do: [" AND ", cond_sql], else: []
@@ -376,7 +373,7 @@ defmodule AshPostgres.Merge do
   defp render_optional_where(_repo, nil, counter), do: {nil, [], counter, nil}
 
   defp render_optional_where(repo, %Ecto.Query{} = query, counter) do
-    {sql, params} = Ecto.Adapters.SQL.to_sql(:all, repo, query, counter: counter)
+    {sql, params} = repo.to_sql(:all, query, counter: counter)
     {before_where, after_where} = split_sql_keyword!(sql, "WHERE")
 
     pred =

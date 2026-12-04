@@ -459,7 +459,7 @@ defmodule AshPostgres.Temporal do
 
     # Render with the portion's bounds reserved as $1 (and $2 when it has an upper).
     counter = if upper, do: 2, else: 1
-    {sql, params} = Ecto.Adapters.SQL.to_sql(kind, repo, query, counter: counter)
+    {sql, params} = repo.to_sql(kind, query, counter: counter)
 
     range = "tstzrange($1::timestamptz, #{if upper, do: "$2::timestamptz", else: "NULL"})"
     sql = split_portion(sql, kind, resource, range, returning?)

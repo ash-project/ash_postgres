@@ -11,7 +11,7 @@ defmodule AshPostgres.MultiTenancy do
   def create_tenant!(tenant_name, repo) do
     tenant_name = trim_tenant_name(tenant_name)
     validate_tenant_name!(tenant_name)
-    Ecto.Adapters.SQL.query!(repo, "CREATE SCHEMA IF NOT EXISTS \"#{tenant_name}\"", [])
+    repo.query!("CREATE SCHEMA IF NOT EXISTS \"#{tenant_name}\"", [])
 
     migrate_tenant(tenant_name, repo)
   end
@@ -95,7 +95,7 @@ defmodule AshPostgres.MultiTenancy do
     validate_tenant_name!(new_name)
 
     if to_string(old_name) != to_string(new_name) do
-      Ecto.Adapters.SQL.query!(repo, "ALTER SCHEMA \"#{old_name}\" RENAME TO \"#{new_name}\"")
+      repo.query!(~s(ALTER SCHEMA "#{old_name}" RENAME TO "#{new_name}"))
     end
 
     :ok

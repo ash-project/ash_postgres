@@ -174,8 +174,7 @@ defmodule AshPostgres.Upsert do
                 {"DEFAULT", {params, counter}}
 
               {:ok, %Ecto.Query{} = query} ->
-                {sql, query_params} =
-                  Ecto.Adapters.SQL.to_sql(:all, repo, query, counter: counter)
+                {sql, query_params} = repo.to_sql(:all, query, counter: counter)
 
                 {["(", sql, ")"], {[query_params | params], counter + length(query_params)}}
 
@@ -212,7 +211,7 @@ defmodule AshPostgres.Upsert do
   defp build_on_conflict(repo, resource, %Ecto.Query{} = query, conflict_target, prefix, counter) do
     query = if prefix, do: %{query | prefix: prefix}, else: query
 
-    {sql, params} = Ecto.Adapters.SQL.to_sql(:update_all, repo, query, counter: counter)
+    {sql, params} = repo.to_sql(:update_all, query, counter: counter)
     {before_set, set_and_where} = split_sql_keyword!(sql, "SET")
 
     on_conflict_sql = [
