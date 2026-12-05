@@ -244,6 +244,33 @@ defmodule AshPostgres.TemporalTest do
       assert lower == created.__metadata__.as_of
     end
 
+    test "an atomic bulk update of a query begins each version at the instant it reports" do
+      Ash.create!(Subscription, %{id: 79, tier: "x", seats: 1})
+
+      %Ash.BulkResult{status: :success, records: [updated]} =
+        Subscription
+        |> Ash.Query.filter(id == 79)
+        |> Ash.bulk_update(:add_seat, %{}, strategy: :atomic, return_records?: true)
+
+      assert %Ash.Range{lower: lower} = updated.valid_at
+      assert lower == updated.__metadata__.as_of
+
+      assert updated.seats == 2
+      assert Ash.reload!(updated).seats == 2
+    end
+
+    test "an atomic bulk destroy of a query ends each version at the instant it reports" do
+      Ash.create!(Subscription, %{id: 80, tier: "x"})
+
+      %Ash.BulkResult{status: :success, records: [destroyed]} =
+        Subscription
+        |> Ash.Query.filter(id == 80)
+        |> Ash.bulk_destroy(:expire, %{}, strategy: :atomic, return_records?: true)
+
+      assert [["x", _lower, upper]] = subscription_timeline(80)
+      assert upper == destroyed.__metadata__.as_of
+    end
+
     test "reload reuses the originating read's instant" do
       sub =
         Subscription
