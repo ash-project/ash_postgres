@@ -474,7 +474,9 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest do
 
     Ash.create!(
       UserOrganisation,
-      %{organization_id: organization.id, user_id: user.id, role: "admin"}, authorize?: false)
+      %{organization_id: organization.id, user_id: user.id, role: "admin"},
+      authorize?: false
+    )
 
     assert {:ok, %{name: "after"}} =
              Ash.update(organization, %{name: "after"}, actor: user, authorize?: true)
@@ -487,7 +489,9 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest do
 
     Ash.create!(
       UserOrganisation,
-      %{organization_id: organization.id, user_id: member.id, role: "member"}, authorize?: false)
+      %{organization_id: organization.id, user_id: member.id, role: "member"},
+      authorize?: false
+    )
 
     Ash.create!(
       UserOrganisation,
@@ -496,7 +500,9 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest do
         user_id: archived_admin.id,
         role: "admin",
         archived_at: DateTime.utc_now()
-      }, authorize?: false)
+      },
+      authorize?: false
+    )
 
     assert {:error, %Ash.Error.Forbidden{}} =
              Ash.update(organization, %{name: "member update"}, actor: member, authorize?: true)
@@ -514,7 +520,9 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest do
 
     Ash.create!(
       UserOrganisation,
-      %{organization_id: organization.id, user_id: user.id, role: "member"}, authorize?: false)
+      %{organization_id: organization.id, user_id: user.id, role: "member"},
+      authorize?: false
+    )
 
     assert {:ok, %{name: "after"}} =
              Ash.update(organization, %{name: "after"},
@@ -536,7 +544,9 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest do
         user_id: archived_user.id,
         role: "member",
         archived_at: DateTime.utc_now()
-      }, authorize?: false)
+      },
+      authorize?: false
+    )
 
     assert {:error, %Ash.Error.Forbidden{}} =
              Ash.update(organization, %{name: "outsider update"},
@@ -559,7 +569,9 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest do
 
     Ash.create!(
       UserOrganisation,
-      %{organization_id: organization.id, user_id: user.id, role: "admin"}, authorize?: false)
+      %{organization_id: organization.id, user_id: user.id, role: "admin"},
+      authorize?: false
+    )
 
     assert %Ash.BulkResult{status: :success, records: [%Organization{name: "after"}]} =
              Ash.bulk_update([organization], :update, %{name: "after"},
@@ -583,7 +595,9 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest do
 
     Ash.create!(
       UserOrganisation,
-      %{organization_id: organization.id, user_id: member.id, role: "member"}, authorize?: false)
+      %{organization_id: organization.id, user_id: member.id, role: "member"},
+      authorize?: false
+    )
 
     assert %Ash.BulkResult{status: :success, records: []} =
              Ash.bulk_update([organization], :update, %{name: "should not update"},
@@ -607,7 +621,9 @@ defmodule AshPostgres.Issue2275CurrentBaselineTest do
 
     Ash.create!(
       UserOrganisation,
-      %{organization_id: organization.id, user_id: user.id, role: "member"}, authorize?: false)
+      %{organization_id: organization.id, user_id: user.id, role: "member"},
+      authorize?: false
+    )
 
     assert %Ash.BulkResult{status: :success, records: [%Organization{name: "after"}]} =
              Ash.bulk_update([organization], :update_related, %{name: "after"},
