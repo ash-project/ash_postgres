@@ -36,6 +36,15 @@ defmodule AshPostgres.Test.Subquery.Parent do
       domain(AshPostgres.Test.Subquery.ChildDomain)
     end
 
+    many_to_many :listed_children, Child do
+      public?(true)
+      through(Through)
+      source_attribute_on_join_resource(:parent_id)
+      destination_attribute_on_join_resource(:child_id)
+      read_action(:listed)
+      domain(AshPostgres.Test.Subquery.ChildDomain)
+    end
+
     has_many(:accesses, Access) do
       public?(true)
     end

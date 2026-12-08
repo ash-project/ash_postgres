@@ -38,6 +38,11 @@ defmodule AshPostgres.Test.Subquery.Access do
     end
   end
 
+  aggregates do
+    count(:child_throughs, [:parent, :children, :throughs])
+    count(:listed_child_throughs, [:parent, :listed_children, :throughs])
+  end
+
   policies do
     policy always() do
       authorize_if(always())

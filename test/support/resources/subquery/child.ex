@@ -38,7 +38,7 @@ defmodule AshPostgres.Test.Subquery.Child do
 
   policies do
     policy [
-      action(:read),
+      action_type(:read),
       expr(
         (not is_nil(^actor(:email)) and
            (exists(throughs.parent, owner_email == ^actor(:email)) or
@@ -55,5 +55,7 @@ defmodule AshPostgres.Test.Subquery.Child do
     default_accept(:*)
 
     defaults([:create, :read, :update, :destroy])
+
+    read(:listed)
   end
 end
