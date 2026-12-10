@@ -169,6 +169,17 @@ defmodule AshPostgres.Mix.Helpers do
     end
   end
 
+  @doc false
+  def with_repo!(repo, opts, fun) do
+    case Ecto.Migrator.with_repo(repo, fun, Keyword.take(opts, [:pool_size])) do
+      {:ok, result, _apps} ->
+        result
+
+      {:error, error} ->
+        Mix.raise("Could not start repo #{inspect(repo)}, error: #{inspect(error)}")
+    end
+  end
+
   def tenants(repo, opts) do
     tenants = repo.all_tenants()
 

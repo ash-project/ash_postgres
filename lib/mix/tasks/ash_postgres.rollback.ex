@@ -87,7 +87,7 @@ defmodule Mix.Tasks.AshPostgres.Rollback do
 
     if opts[:tenants] do
       for repo <- repos do
-        Ecto.Migrator.with_repo(repo, fn repo ->
+        AshPostgres.Mix.Helpers.with_repo!(repo, opts, fn repo ->
           for tenant <- tenants(repo, opts) do
             Mix.Task.reenable("ecto.rollback")
             rest_opts = AshPostgres.Mix.Helpers.delete_arg(rest_opts, "--prefix")
