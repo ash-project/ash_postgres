@@ -6,7 +6,8 @@ defmodule AshPostgresTest do
   use AshPostgres.RepoCase, async: false
   import ExUnit.CaptureLog
 
-  # True for a held post. It can only be decided against the records.
+  # True for a held post. It can only be decided against the records. The hold
+  # is in the title, or in an attribute that is not selected by default.
   defmodule Held do
     @moduledoc false
     use Ash.Policy.Check
@@ -15,7 +16,7 @@ defmodule AshPostgresTest do
     def strict_check(_actor, _authorizer, _opts), do: {:ok, :unknown}
 
     def check(_actor, records, _authorizer, _opts),
-      do: Enum.filter(records, &(&1.title == "held"))
+      do: Enum.filter(records, &("held" in [&1.title, &1.not_selected_by_default]))
   end
 
   defmodule NotHeld do
@@ -26,7 +27,7 @@ defmodule AshPostgresTest do
     def strict_check(_actor, _authorizer, _opts), do: {:ok, :unknown}
 
     def check(_actor, records, _authorizer, _opts),
-      do: Enum.reject(records, &(&1.title == "held"))
+      do: Enum.reject(records, &("held" in [&1.title, &1.not_selected_by_default]))
   end
 
   defmodule RuntimeCheckDomain do
@@ -53,7 +54,7 @@ defmodule AshPostgresTest do
     end
 
     actions do
-      defaults([:read, create: [:title]])
+      defaults([:read, create: [:title, :not_selected_by_default]])
 
       for name <- [:forbid_if_held, :authorize_if_not_held] do
         update name do
@@ -73,6 +74,10 @@ defmodule AshPostgresTest do
       attribute(:title, :string) do
         public?(true)
         source(:title_column)
+      end
+
+      attribute :not_selected_by_default, :string do
+        select_by_default?(false)
       end
     end
 
@@ -138,12 +143,17 @@ defmodule AshPostgresTest do
   end
 
   # ETS and Mnesia return every attribute whatever is selected, so only a SQL
-  # data layer shows whether `check/4` is given the whole record.
-  for action <- [:forbid_if_held, :authorize_if_not_held] do
-    describe "a runtime check on #{action}" do
+  # data layer shows whether `check/4` is given the whole record. The whole
+  # record includes the attributes that are not selected by default.
+  for action <- [:forbid_if_held, :authorize_if_not_held],
+      attribute <- [:title, :not_selected_by_default] do
+    describe "a runtime check on #{action} that reads #{attribute}" do
       setup do
         open = Ash.create!(RuntimeCheckPost, %{title: "open"}, authorize?: false)
-        held = Ash.create!(RuntimeCheckPost, %{title: "held"}, authorize?: false)
+
+        held =
+          Ash.create!(RuntimeCheckPost, %{unquote(attribute) => "held"}, authorize?: false)
+
         %{open: open, held: held, actor: %{id: 1}}
       end
 
@@ -160,8 +170,8 @@ defmodule AshPostgresTest do
         assert {:error, %Ash.Error.Forbidden{}} = destroy.(ctx.held)
         assert :ok = destroy.(ctx.open)
 
-        assert ["held"] ==
-                 RuntimeCheckPost |> Ash.read!(authorize?: false) |> Enum.map(& &1.title)
+        assert [ctx.held.id] ==
+                 RuntimeCheckPost |> Ash.read!(authorize?: false) |> Enum.map(& &1.id)
       end
     end
   end
