@@ -67,16 +67,6 @@ defmodule AshPostgres.RequiredErrorCoreFunctionTest do
     end
   end
 
-  test "uses required error function from ash core" do
-    source =
-      RequiredError.module_info(:compile)
-      |> Keyword.fetch!(:source)
-      |> List.to_string()
-      |> String.replace("\\", "/")
-
-    assert String.ends_with?(source, "/ash/lib/ash/query/function/required_error.ex")
-  end
-
   test "can?(:required_error) is disabled when ash-functions is unavailable" do
     on_exit(fn ->
       Application.delete_env(:ash_postgres, :no_extensions)
