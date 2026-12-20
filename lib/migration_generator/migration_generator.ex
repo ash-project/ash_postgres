@@ -2382,24 +2382,15 @@ defmodule AshPostgres.MigrationGenerator do
         }
       end)
 
-    # Place unique indexes after create/add attributes but before alter attributes
-    # so FKs that reference identity columns see the unique index (issue #236).
-    {creates_and_adds, alter_and_rest} =
-      Enum.split_while(attribute_operations, fn
-        %Operation.AlterAttribute{} -> false
-        _ -> true
-      end)
-
     # Schema moves must run before operations rendered against the new schema.
     [
       acc,
       pkey_operations,
       unique_indexes_to_remove,
-      creates_and_adds,
-      unique_indexes_to_add,
-      alter_and_rest,
+      attribute_operations,
       reference_indexes_to_add,
       reference_indexes_to_remove,
+      unique_indexes_to_add,
       unique_indexes_to_rename,
       constraints_to_remove,
       constraints_to_add,
