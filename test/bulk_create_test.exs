@@ -976,7 +976,7 @@ defmodule AshPostgres.BulkCreateTest do
       end
 
       actions do
-        defaults([:read])
+        defaults([:read, create: [:email, :label]])
 
         create :upsert_noop do
           accept([:email, :label])
@@ -1157,6 +1157,22 @@ defmodule AshPostgres.BulkCreateTest do
       assert returned.id == existing.id
       assert to_string(returned.email) == "alice@example.com"
       assert returned.label == "original"
+
+      %Ash.BulkResult{records: [normalized], errors: []} =
+        Ash.bulk_create!(
+          [%{email: "Alice@Example.com", label: "updated"}],
+          CiStringKeyItem,
+          :create,
+          upsert?: true,
+          upsert_identity: :unique_email,
+          upsert_fields: [:email, :label],
+          return_records?: true,
+          return_errors?: true
+        )
+
+      assert normalized.id == existing.id
+      assert to_string(normalized.email) == "Alice@Example.com"
+      assert normalized.label == "updated"
     end
 
     test "only conditional bulk upserts widen RETURNING with unselected identity keys" do

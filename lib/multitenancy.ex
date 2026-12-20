@@ -27,6 +27,14 @@ defmodule AshPostgres.MultiTenancy do
       prefix: tenant_name
     )
 
+    {migration_repo, versions_query, versions_opts} =
+      Ecto.Migration.SchemaMigration.versions(repo, repo.config(), tenant_name)
+
+    migrated_versions =
+      versions_query
+      |> migration_repo.all(versions_opts)
+      |> MapSet.new()
+
     [tenant_migrations_path, "**", "*.exs"]
     |> Path.join()
     |> Path.wildcard()
@@ -44,6 +52,7 @@ defmodule AshPostgres.MultiTenancy do
     end)
     |> Enum.map(&extract_migration_info/1)
     |> Enum.filter(& &1)
+    |> Enum.reject(fn {version, _name, _file} -> MapSet.member?(migrated_versions, version) end)
     |> Enum.map(&load_migration_with_file!/1)
     |> then(fn migrations ->
       if repo.in_transaction?() do

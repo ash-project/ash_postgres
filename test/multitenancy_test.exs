@@ -708,12 +708,41 @@ defmodule AshPostgres.Test.MultitenancyTest do
       end
     end
 
+    defmodule ManagedNameOrg do
+      @moduledoc false
+      use Ash.Resource,
+        domain: AshPostgres.Test.MultitenancyTest.CreateOnlyTenantDomain,
+        data_layer: AshPostgres.DataLayer
+
+      postgres do
+        table "multitenant_orgs"
+        repo(AshPostgres.TestRepo)
+
+        manage_tenant do
+          template(["org_", :name])
+          create?(true)
+          update?(true)
+        end
+      end
+
+      attributes do
+        uuid_primary_key(:id, writable?: true)
+        attribute(:name, :string, public?: true)
+      end
+
+      actions do
+        default_accept(:*)
+        defaults([:create, :read, :update, :destroy])
+      end
+    end
+
     defmodule CreateOnlyTenantDomain do
       @moduledoc false
       use Ash.Domain
 
       resources do
         resource(CreateOnlyTenantOrg)
+        resource(ManagedNameOrg)
       end
     end
 
@@ -878,6 +907,151 @@ defmodule AshPostgres.Test.MultitenancyTest do
 
       refute Map.has_key?(inserted.__metadata__, :upsert_action)
       assert schema_exists?(tenant(inserted))
+    end
+
+    test "create_tenant! is idempotent when tenant migrations already exist", %{org1: org1} do
+      assert :ok == AshPostgres.MultiTenancy.create_tenant!(tenant(org1), AshPostgres.TestRepo)
+      assert schema_exists?(tenant(org1))
+    end
+
+    test "bulk upsert updates existing manage_tenant row without failing when include_upsert_action? is false",
+         %{org1: org1} do
+      Application.put_env(:ash_postgres, :test_include_upsert_action?, false)
+      on_exit(fn -> Application.delete_env(:ash_postgres, :test_include_upsert_action?) end)
+
+      assert %Ash.BulkResult{status: :success, records: [updated, inserted]} =
+               Ash.bulk_create(
+                 [
+                   %{id: org1.id, name: "updated_without_xmax"},
+                   %{name: "inserted_without_xmax_mixed"}
+                 ],
+                 Org,
+                 :create,
+                 upsert?: true,
+                 upsert_fields: [:name],
+                 return_records?: true,
+                 return_errors?: true,
+                 authorize?: false
+               )
+
+      assert updated.id == org1.id
+      assert updated.name == "updated_without_xmax"
+      assert schema_exists?(tenant(inserted))
+    end
+
+    test "bulk and single-row upserts reject modifying manage_tenant template attributes when update? is true",
+         %{
+           org1: org1
+         } do
+      created =
+        Ash.create!(ManagedNameOrg, %{name: "slug_a"}, authorize?: false)
+
+      assert schema_exists?("org_slug_a")
+
+      # Updating a template field (:name) on conflict by :id would orphan org_slug_a.
+      assert %Ash.BulkResult{status: :error, errors: errors} =
+               Ash.bulk_create(
+                 [%{id: created.id, name: "slug_b"}],
+                 ManagedNameOrg,
+                 :create,
+                 upsert?: true,
+                 upsert_fields: [:name],
+                 return_records?: true,
+                 return_errors?: true,
+                 authorize?: false
+               )
+
+      assert Enum.any?(errors, fn err ->
+               Exception.message(err) =~ "tenant template"
+             end)
+
+      # Single-row upsert enforces the same template guard.
+      assert {:error, error} =
+               Ash.create(
+                 ManagedNameOrg,
+                 %{id: created.id, name: "slug_c"},
+                 upsert?: true,
+                 authorize?: false
+               )
+
+      assert Exception.message(error) =~ "tenant template"
+
+      # Explicitly listing a template field in upsert_fields is rejected even when it is a conflict key
+      # (non-exact types like citext or nondeterministic collations can still mutate stored values).
+      assert %Ash.BulkResult{status: :error, errors: key_errors} =
+               Ash.bulk_create(
+                 [%{id: org1.id, name: "explicit_id_rejected"}],
+                 Org,
+                 :create,
+                 upsert?: true,
+                 upsert_fields: [:id, :name],
+                 return_records?: true,
+                 return_errors?: true,
+                 authorize?: false
+               )
+
+      assert Enum.any?(key_errors, fn err ->
+               Exception.message(err) =~ "tenant template"
+             end)
+
+      # Updating non-template fields via :replace_all_except or default single-row upsert succeeds.
+      assert %Ash.BulkResult{status: :success, records: [updated]} =
+               Ash.bulk_create(
+                 [%{id: org1.id, name: "replace_except_ok"}],
+                 Org,
+                 :create,
+                 upsert?: true,
+                 upsert_fields: {:replace_all_except, [:id]},
+                 return_records?: true,
+                 return_errors?: true,
+                 authorize?: false
+               )
+
+      assert updated.id == org1.id
+      assert updated.name == "replace_except_ok"
+
+      assert single_updated =
+               Ash.create!(
+                 Org,
+                 %{id: org1.id, name: "single_row_ok"},
+                 upsert?: true,
+                 authorize?: false
+               )
+
+      assert single_updated.id == org1.id
+      assert single_updated.name == "single_row_ok"
+
+      # No-op upsert (upsert_fields: []) leaves template attributes untouched and succeeds.
+      assert %Ash.BulkResult{status: :success, records: [noop]} =
+               Ash.bulk_create(
+                 [%{id: created.id, name: "slug_ignored"}],
+                 ManagedNameOrg,
+                 :create,
+                 upsert?: true,
+                 upsert_fields: [],
+                 return_records?: true,
+                 return_errors?: true,
+                 authorize?: false
+               )
+
+      assert noop.id == created.id
+      assert noop.name == "slug_a"
+    end
+
+    test "non-upsert bulk_create creates tenants even when return_records?: false" do
+      new_id = Ash.UUID.generate()
+
+      assert %Ash.BulkResult{status: :success, records: nil} =
+               Ash.bulk_create(
+                 [%{id: new_id, name: "plain_bulk_no_return"}],
+                 Org,
+                 :create,
+                 return_records?: false,
+                 return_errors?: true,
+                 authorize?: false
+               )
+
+      assert schema_exists?("org_#{new_id}")
     end
   end
 end
