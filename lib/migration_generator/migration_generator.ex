@@ -1813,33 +1813,30 @@ defmodule AshPostgres.MigrationGenerator do
 
   defp group_into_phases(
          [%Operation.AddAttribute{table: table, schema: schema} = op | rest],
-         %{table: table, schema: schema} = phase,
+         %Phase.Create{table: table, schema: schema} = phase,
          acc
        ) do
     group_into_phases(rest, %{phase | operations: [op | phase.operations]}, acc)
   end
 
+  # Keep each `Phase.Alter` homogeneous (`AddAttribute`, `AlterAttribute`, or
+  # `RemoveAttribute` only): PostgreSQL reorders subcommands of a single `ALTER
+  # TABLE` by pass (`DROP`, then `ALTER TYPE`, then `ADD COLUMN`, then `ADD
+  # CONSTRAINT`), so mixing operation kinds in one `alter table` block breaks
+  # ordering in `up` or reversed `down` (for example, `add` and `modify` on the
+  # same column fail with "column does not exist" in both directions).
+  # `RenameAttribute` carries `no_phase: true` and falls through so
+  # `rename table(...)` always renders outside `alter table(...)`.
   defp group_into_phases(
-         [%Operation.AlterAttribute{table: table, schema: schema} = op | rest],
-         %Phase.Alter{table: table, schema: schema} = phase,
+         [%op_struct{table: table, schema: schema} = op | rest],
+         %Phase.Alter{table: table, schema: schema, operations: [%op_struct{} | _]} = phase,
          acc
-       ) do
-    group_into_phases(rest, %{phase | operations: [op | phase.operations]}, acc)
-  end
-
-  defp group_into_phases(
-         [%Operation.RenameAttribute{table: table, schema: schema} = op | rest],
-         %Phase.Alter{table: table, schema: schema} = phase,
-         acc
-       ) do
-    group_into_phases(rest, %{phase | operations: [op | phase.operations]}, acc)
-  end
-
-  defp group_into_phases(
-         [%Operation.RemoveAttribute{table: table, schema: schema} = op | rest],
-         %{table: table, schema: schema} = phase,
-         acc
-       ) do
+       )
+       when op_struct in [
+              Operation.AddAttribute,
+              Operation.AlterAttribute,
+              Operation.RemoveAttribute
+            ] do
     group_into_phases(rest, %{phase | operations: [op | phase.operations]}, acc)
   end
 

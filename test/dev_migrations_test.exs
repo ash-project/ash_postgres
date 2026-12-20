@@ -360,6 +360,230 @@ defmodule AshPostgres.DevMigrationsTest do
       assert table_exists?("as")
       assert table_exists?("junctions")
     end
+
+    test "adding a composite match_with reference to an existing table migrates up and rolls back cleanly",
+         %{snapshot_path: snapshot_path} do
+      defresource CellParent do
+        postgres do
+          table "cell_parents"
+          repo(AshPostgres.DevTestRepo)
+        end
+
+        actions do
+          defaults([:create, :read, :update, :destroy])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:cell_id, :string, primary_key?: true, allow_nil?: false, public?: true)
+        end
+      end
+
+      defresource CellChild do
+        postgres do
+          table "cell_children"
+          repo(AshPostgres.DevTestRepo)
+        end
+
+        actions do
+          defaults([:create, :read, :update, :destroy])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+        end
+      end
+
+      defdomain([CellParent, CellChild])
+
+      File.rm_rf!(Path.join(snapshot_path, "dev_test_repo/multitenant_orgs"))
+
+      on_exit(fn ->
+        AshPostgres.DevTestRepo.query!(
+          ~s(DROP TABLE IF EXISTS "cell_children", "cell_parents" CASCADE)
+        )
+      end)
+
+      migrations_path = AshPostgres.TestPaths.path(["dev_test_repo", "migrations"])
+      existing_files = Path.wildcard(Path.join(migrations_path, "**/*.exs"))
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migrations_path,
+        auto_name: true
+      )
+
+      assert [file1] = Path.wildcard(Path.join(migrations_path, "**/*.exs")) -- existing_files
+      migrate(existing_files |> Enum.sort() |> List.last())
+
+      # Ensure second migration gets a strictly greater timestamp than file1
+      Process.sleep(1_100)
+
+      defresource CellChild do
+        postgres do
+          table "cell_children"
+          repo(AshPostgres.DevTestRepo)
+
+          references do
+            reference(:cell_parent, match_with: [parent_cell_id: :cell_id])
+          end
+        end
+
+        actions do
+          defaults([:create, :read, :update, :destroy])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:parent_id, :uuid, public?: true)
+          attribute(:parent_cell_id, :string, public?: true)
+        end
+
+        relationships do
+          belongs_to :cell_parent, CellParent do
+            source_attribute(:parent_id)
+            define_attribute?(false)
+            public?(true)
+          end
+        end
+      end
+
+      defdomain([CellParent, CellChild])
+
+      before_second = Path.wildcard(Path.join(migrations_path, "**/*.exs"))
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migrations_path,
+        auto_name: true
+      )
+
+      assert [file2] = Path.wildcard(Path.join(migrations_path, "**/*.exs")) -- before_second
+
+      migrate(file1)
+      assert column_exists?("cell_children", "parent_id")
+      assert column_exists?("cell_children", "parent_cell_id")
+
+      rollback_file(file2)
+      refute column_exists?("cell_children", "parent_id")
+      refute column_exists?("cell_children", "parent_cell_id")
+    end
+
+    test "adding a column while renaming and modifying another migrates up and rolls back cleanly",
+         %{snapshot_path: snapshot_path} do
+      defresource RenameItem do
+        postgres do
+          table "rename_items"
+          repo(AshPostgres.DevTestRepo)
+        end
+
+        actions do
+          defaults([:create, :read, :update, :destroy])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:title, :string, public?: true)
+        end
+      end
+
+      defdomain([RenameItem])
+
+      File.rm_rf!(Path.join(snapshot_path, "dev_test_repo/multitenant_orgs"))
+
+      on_exit(fn ->
+        AshPostgres.DevTestRepo.query!(~s(DROP TABLE IF EXISTS "rename_items" CASCADE))
+      end)
+
+      migrations_path = AshPostgres.TestPaths.path(["dev_test_repo", "migrations"])
+      existing_files = Path.wildcard(Path.join(migrations_path, "**/*.exs"))
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migrations_path,
+        auto_name: true
+      )
+
+      assert [file1] = Path.wildcard(Path.join(migrations_path, "**/*.exs")) -- existing_files
+      migrate(existing_files |> Enum.sort() |> List.last())
+
+      Process.sleep(1_100)
+
+      defresource RenameItem do
+        postgres do
+          table "rename_items"
+          repo(AshPostgres.DevTestRepo)
+        end
+
+        actions do
+          defaults([:create, :read, :update, :destroy])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:note, :string, public?: true)
+          attribute(:name, :string, allow_nil?: false, default: "untitled", public?: true)
+        end
+      end
+
+      defdomain([RenameItem])
+
+      send(self(), {:mix_shell_input, :yes?, true})
+      send(self(), {:mix_shell_input, :prompt, "name"})
+
+      before_second = Path.wildcard(Path.join(migrations_path, "**/*.exs"))
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migrations_path,
+        auto_name: true
+      )
+
+      assert [file2] = Path.wildcard(Path.join(migrations_path, "**/*.exs")) -- before_second
+
+      migrate(file1)
+      assert column_exists?("rename_items", "note")
+      assert column_exists?("rename_items", "name")
+      refute column_exists?("rename_items", "title")
+
+      rollback_file(file2)
+      refute column_exists?("rename_items", "note")
+      refute column_exists?("rename_items", "name")
+      assert column_exists?("rename_items", "title")
+    end
+  end
+
+  defp rollback_file(file) do
+    {version, "_" <> _} = file |> Path.basename() |> Path.rootname() |> Integer.parse()
+    [{mod, _}] = Code.compile_file(file)
+
+    Ecto.Migration.Runner.run(
+      AshPostgres.DevTestRepo,
+      [],
+      version,
+      mod,
+      :forward,
+      :down,
+      :down,
+      all: true
+    )
+
+    Ecto.Migration.SchemaMigration.down(
+      AshPostgres.DevTestRepo,
+      AshPostgres.DevTestRepo.config(),
+      version,
+      prefix: nil
+    )
+  end
+
+  defp column_exists?(table, column, schema \\ "public") do
+    %{rows: [[exists]]} =
+      AshPostgres.DevTestRepo.query!(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3)",
+        [schema, table, column]
+      )
+
+    exists
   end
 
   defp migrate(after_file) do
