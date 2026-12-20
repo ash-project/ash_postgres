@@ -9031,4 +9031,217 @@ defmodule AshPostgres.MigrationGeneratorTest do
       end
     end
   end
+
+  describe "alter table phase grouping" do
+    test "separates add and modify phases when adding a composite match_with FK to an existing table",
+         %{snapshot_path: snapshot_path, migration_path: migration_path} do
+      defresource CompositeParent, "composite_parents" do
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:cell_id, :string, primary_key?: true, allow_nil?: false, public?: true)
+        end
+      end
+
+      defresource CompositeChild, "composite_children" do
+        attributes do
+          uuid_primary_key(:id)
+        end
+      end
+
+      defdomain([CompositeParent, CompositeChild])
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migration_path,
+        quiet: true,
+        format: false,
+        auto_name: true
+      )
+
+      defresource CompositeChild, "composite_children" do
+        postgres do
+          references do
+            reference(:parent, match_with: [parent_cell_id: :cell_id])
+          end
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:parent_id, :uuid, public?: true)
+          attribute(:parent_cell_id, :string, public?: true)
+        end
+
+        relationships do
+          belongs_to :parent, CompositeParent do
+            source_attribute(:parent_id)
+            define_attribute?(false)
+            public?(true)
+          end
+        end
+      end
+
+      defdomain([CompositeParent, CompositeChild])
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migration_path,
+        quiet: true,
+        format: false,
+        auto_name: true
+      )
+
+      assert [_file1, file2] =
+               Enum.sort(Path.wildcard("#{migration_path}/**/*_migrate_resources*.exs"))
+               |> Enum.reject(&String.contains?(&1, "extensions"))
+
+      contents = File.read!(file2)
+      [up_side, down_side] = String.split(contents, "def down", parts: 2)
+
+      # Both columns are batched in one add phase, and the composite FK modify lands in a separate alter block.
+      up_alters = Regex.scan(~r/alter table\(:composite_children\) do.*?end/s, up_side)
+      assert length(up_alters) == 2
+      [[add_block], [modify_block]] = up_alters
+
+      assert add_block =~ "add :parent_id, :uuid"
+      assert add_block =~ "add :parent_cell_id, :text"
+      refute add_block =~ "modify :"
+
+      assert modify_block =~ "modify :parent_id, references(:composite_parents"
+      refute modify_block =~ "add :"
+
+      # Down keeps modify and remove in separate alter blocks so PostgreSQL AT_PASS_DROP
+      # does not run before AT_PASS_ALTER_TYPE.
+      down_alters = Regex.scan(~r/alter table\(:composite_children\) do.*?end/s, down_side)
+      assert length(down_alters) == 2
+      [[down_modify_block], [down_remove_block]] = down_alters
+
+      assert down_modify_block =~ "modify :parent_id, :uuid"
+      refute down_modify_block =~ "remove :"
+
+      assert down_remove_block =~ "remove :parent_cell_id"
+      assert down_remove_block =~ "remove :parent_id"
+      refute down_remove_block =~ "modify :"
+    end
+
+    test "emits rename table outside alter table when combined with adds and modifies", %{
+      snapshot_path: snapshot_path,
+      migration_path: migration_path
+    } do
+      defposts do
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:title, :string, public?: true)
+        end
+      end
+
+      defdomain([Post])
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migration_path,
+        quiet: true,
+        format: false,
+        auto_name: true
+      )
+
+      defposts do
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:note, :string, public?: true)
+          attribute(:name, :string, allow_nil?: false, default: "untitled", public?: true)
+        end
+      end
+
+      defdomain([Post])
+
+      send(self(), {:mix_shell_input, :yes?, true})
+      send(self(), {:mix_shell_input, :prompt, "name"})
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migration_path,
+        quiet: true,
+        format: false,
+        auto_name: true
+      )
+
+      assert [_file1, file2] =
+               Enum.sort(Path.wildcard("#{migration_path}/**/*_migrate_resources*.exs"))
+               |> Enum.reject(&String.contains?(&1, "extensions"))
+
+      contents = File.read!(file2)
+      [up_side, down_side] = String.split(contents, "def down", parts: 2)
+
+      assert up_side =~ "rename table(:posts), :title, to: :name"
+      assert down_side =~ "rename table(:posts), :name, to: :title"
+
+      for [alter_block] <- Regex.scan(~r/alter table\(:posts\) do.*?end/s, contents) do
+        refute alter_block =~ "rename table("
+      end
+    end
+
+    test "separates add and remove phases while keeping consecutive same-kind ops batched", %{
+      snapshot_path: snapshot_path,
+      migration_path: migration_path
+    } do
+      defposts do
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:old_a, :string, public?: true)
+          attribute(:old_b, :string, public?: true)
+        end
+      end
+
+      defdomain([Post])
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migration_path,
+        quiet: true,
+        format: false,
+        auto_name: true
+      )
+
+      defposts do
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:new_a, :string, public?: true)
+          attribute(:new_b, :string, public?: true)
+        end
+      end
+
+      defdomain([Post])
+
+      send(self(), {:mix_shell_input, :yes?, false})
+      send(self(), {:mix_shell_input, :yes?, false})
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migration_path,
+        quiet: true,
+        format: false,
+        dont_drop_columns: false,
+        auto_name: true
+      )
+
+      assert [_file1, file2] =
+               Enum.sort(Path.wildcard("#{migration_path}/**/*_migrate_resources*.exs"))
+               |> Enum.reject(&String.contains?(&1, "extensions"))
+
+      contents = File.read!(file2)
+      [up_side, _down_side] = String.split(contents, "def down", parts: 2)
+
+      up_alters = Regex.scan(~r/alter table\(:posts\) do.*?end/s, up_side)
+      assert length(up_alters) == 2
+      [[add_block], [remove_block]] = up_alters
+
+      assert add_block =~ "add :new_a, :text"
+      assert add_block =~ "add :new_b, :text"
+      refute add_block =~ "remove :"
+
+      assert remove_block =~ "remove :old_a"
+      assert remove_block =~ "remove :old_b"
+      refute remove_block =~ "add :"
+    end
+  end
 end
