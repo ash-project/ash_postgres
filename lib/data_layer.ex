@@ -2826,10 +2826,17 @@ defmodule AshPostgres.DataLayer do
       identity = options[:identity]
       keys = upsert_correlation_keys(resource, options)
 
+      all_returned? =
+        case result do
+          {_, results} when is_list(results) -> length(results) == length(changesets)
+          _ -> false
+        end
+
       # if it's single the return_skipped_upsert? is handled at the
       # call site https://github.com/ash-project/ash_postgres/blob/0b21d4a99cc3f6d8676947e291ac9b9d57ad6e2e/lib/data_layer.ex#L3046-L3046
       result =
-        if options[:upsert?] && options[:return_skipped_upsert?] && !opts[:single?] do
+        if options[:upsert?] && options[:return_skipped_upsert?] && !options[:single?] &&
+             !all_returned? do
           [changeset | _] = changesets
 
           results_by_identity =
@@ -2907,39 +2914,12 @@ defmodule AshPostgres.DataLayer do
 
             {:ok, results}
           else
-            results_by_identity =
-              results
-              |> Enum.into(%{}, fn r ->
-                {Map.take(r, keys), r}
-              end)
-
             results =
-              if options[:upsert?] do
-                changesets
-                |> Enum.map(fn changeset ->
-                  identity = changeset_correlation_key(changeset, keys)
-
-                  result_for_changeset = Map.get(results_by_identity, identity)
-
-                  if result_for_changeset do
-                    if !opts[:upsert?] do
-                      maybe_create_tenant!(resource, result_for_changeset)
-                    end
-
-                    # Compatibility fallback
-                    Ash.Resource.put_metadata(
-                      result_for_changeset,
-                      :bulk_action_ref,
-                      changeset.context[:bulk_create][:ref]
-                    )
-                  end
-                end)
-                |> Enum.filter(& &1)
-              else
+              if !options[:upsert?] || length(results) == length(changesets) do
                 results
                 |> Enum.zip(changesets)
                 |> Enum.map(fn {result, changeset} ->
-                  if !opts[:upsert?] do
+                  if !options[:upsert?] do
                     maybe_create_tenant!(resource, result)
                   end
 
@@ -2950,6 +2930,29 @@ defmodule AshPostgres.DataLayer do
                     changeset.context[:bulk_create][:ref]
                   )
                 end)
+              else
+                results_by_identity =
+                  results
+                  |> Enum.into(%{}, fn r ->
+                    {Map.take(r, keys), r}
+                  end)
+
+                changesets
+                |> Enum.map(fn changeset ->
+                  identity = changeset_correlation_key(changeset, keys)
+
+                  result_for_changeset = Map.get(results_by_identity, identity)
+
+                  if result_for_changeset do
+                    # Compatibility fallback
+                    Ash.Resource.put_metadata(
+                      result_for_changeset,
+                      :bulk_action_ref,
+                      changeset.context[:bulk_create][:ref]
+                    )
+                  end
+                end)
+                |> Enum.filter(& &1)
               end
 
             {:ok, results}
@@ -2979,10 +2982,17 @@ defmodule AshPostgres.DataLayer do
   end
 
   # The keys `bulk_create/3` uses to pair returned rows back up with their changesets when
-  # upserting. Positional correlation isn't an option there: the rows PostgreSQL returns are
-  # neither guaranteed to be in input order nor guaranteed to be one per input.
+  # rows are skipped during a conditional bulk upsert. Prefer `options[:upsert_keys]` (which
+  # includes the tenant attribute for attribute-multitenant identities), falling back to the
+  # identity keys and then the resource primary key.
   defp upsert_correlation_keys(resource, options) do
-    Map.get(options[:identity] || %{}, :keys) || Ash.Resource.Info.primary_key(resource)
+    case options[:upsert_keys] do
+      [_ | _] = upsert_keys ->
+        upsert_keys
+
+      _ ->
+        Map.get(options[:identity] || %{}, :keys) || Ash.Resource.Info.primary_key(resource)
+    end
   end
 
   # The correlation key for a changeset. `Map.take/2` would drop identity keys the changeset
@@ -3256,10 +3266,21 @@ defmodule AshPostgres.DataLayer do
       upsert_fields --
         (Keyword.keys(Enum.at(changesets, 0).atomics) -- keys)
 
+    no_op_upsert? = fields_to_upsert == []
+
     fields_to_upsert =
       case fields_to_upsert do
         [] ->
-          keys
+          case Enum.filter(keys, &Ash.Resource.Info.attribute(resource, &1)) do
+            [] ->
+              # A calculation-only identity has no writable columns to re-assign on conflict;
+              # fall back to a no-op self-assignment on the primary key so `DO UPDATE` still
+              # locks and returns the conflicting row.
+              Ash.Resource.Info.primary_key(resource)
+
+            attr_keys ->
+              attr_keys
+          end
 
         fields_to_upsert ->
           # Include fields with update_defaults (e.g. update_timestamp)
@@ -3294,8 +3315,17 @@ defmodule AshPostgres.DataLayer do
         raise "Only attribute names can be used in upsert_fields"
       end
 
-      case Keyword.fetch(update_defaults, upsert_field) do
-        {:ok, default} ->
+      cond do
+        no_op_upsert? ->
+          # When no fields are being updated on conflict (e.g. `upsert_fields: []`), emit a
+          # no-op self-assignment (`col = t0.col`) instead of `EXCLUDED.col` so PostgreSQL
+          # locks and returns the conflicting row without overwriting a primary key fallback
+          # with a fresh default or mutating case-insensitive key values.
+          {upsert_field, Ecto.Query.dynamic([row], field(row, ^upsert_field))}
+
+        match?({:ok, _}, Keyword.fetch(update_defaults, upsert_field)) ->
+          {:ok, default} = Keyword.fetch(update_defaults, upsert_field)
+
           if upsert_field in upsert_fields do
             {upsert_field,
              Ecto.Query.dynamic(
@@ -3310,7 +3340,7 @@ defmodule AshPostgres.DataLayer do
             {upsert_field, default}
           end
 
-        :error ->
+        true ->
           {upsert_field,
            Ecto.Query.dynamic(
              [],
@@ -4441,7 +4471,7 @@ defmodule AshPostgres.DataLayer do
     if AshPostgres.DataLayer.Info.manage_tenant_update?(resource) do
       {:error, "Cannot currently upsert a resource that owns a tenant"}
     else
-      keys = keys || Ash.Resource.Info.primary_key(keys)
+      keys = keys || Ash.Resource.Info.primary_key(resource)
 
       touch_update_defaults? =
         changeset.context[:private][:touch_update_defaults?] != false

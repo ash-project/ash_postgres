@@ -606,4 +606,26 @@ defmodule AshPostgres.Test.UpsertTest do
       assert Ash.Resource.get_metadata(updated, :upsert_action) == :update
     end
   end
+
+  test "DataLayer.upsert/4 falls back to the resource primary key when keys is nil" do
+    id = Ash.UUID.generate()
+
+    changeset =
+      Post
+      |> Ash.Changeset.for_create(:create, %{id: id, title: "initial"})
+      |> Map.put(:action_select, [:id, :title])
+
+    assert {:ok, inserted} = AshPostgres.DataLayer.upsert(Post, changeset, nil, nil)
+    assert inserted.id == id
+    assert inserted.title == "initial"
+
+    update_changeset =
+      Post
+      |> Ash.Changeset.for_create(:create, %{id: id, title: "updated"})
+      |> Map.put(:action_select, [:id, :title])
+
+    assert {:ok, updated} = AshPostgres.DataLayer.upsert(Post, update_changeset, nil, nil)
+    assert updated.id == id
+    assert updated.title == "updated"
+  end
 end
