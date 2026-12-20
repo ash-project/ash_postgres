@@ -678,4 +678,206 @@ defmodule AshPostgres.Test.MultitenancyTest do
       assert post1_id == post1.id
     end
   end
+
+  describe "manage_tenant on upserts" do
+    defmodule CreateOnlyTenantOrg do
+      @moduledoc false
+      use Ash.Resource,
+        domain: AshPostgres.Test.MultitenancyTest.CreateOnlyTenantDomain,
+        data_layer: AshPostgres.DataLayer
+
+      postgres do
+        table "multitenant_orgs"
+        repo(AshPostgres.TestRepo)
+
+        manage_tenant do
+          template(["org_", :id])
+          create?(true)
+          update?(false)
+        end
+      end
+
+      attributes do
+        uuid_primary_key(:id, writable?: true)
+        attribute(:name, :string, public?: true)
+      end
+
+      actions do
+        default_accept(:*)
+        defaults([:create, :read, :update, :destroy])
+      end
+    end
+
+    defmodule CreateOnlyTenantDomain do
+      @moduledoc false
+      use Ash.Domain
+
+      resources do
+        resource(CreateOnlyTenantOrg)
+      end
+    end
+
+    defp schema_exists?(schema_name) do
+      %{rows: [[exists]]} =
+        AshPostgres.TestRepo.query!(
+          "SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = $1)",
+          [schema_name]
+        )
+
+      exists
+    end
+
+    test "bulk upsert creates tenants only for newly inserted rows", %{org1: org1} do
+      assert %Ash.BulkResult{status: :success, records: [updated, inserted]} =
+               Ash.bulk_create(
+                 [
+                   %{id: org1.id, name: "updated_via_upsert"},
+                   %{name: "inserted_via_upsert"}
+                 ],
+                 Org,
+                 :create,
+                 upsert?: true,
+                 upsert_fields: [:name],
+                 return_records?: true,
+                 return_errors?: true,
+                 authorize?: false
+               )
+
+      assert updated.id == org1.id
+      assert updated.name == "updated_via_upsert"
+      assert Ash.Resource.get_metadata(updated, :upsert_action) == :update
+
+      assert inserted.name == "inserted_via_upsert"
+      assert Ash.Resource.get_metadata(inserted, :upsert_action) == :insert
+      assert schema_exists?(tenant(inserted))
+
+      post =
+        Post
+        |> Ash.Changeset.for_create(:create, %{name: "in_new_tenant"},
+          authorize?: false,
+          tenant: tenant(inserted)
+        )
+        |> Ash.create!()
+
+      assert post.name == "in_new_tenant"
+    end
+
+    test "conditional bulk upsert creates tenants only for newly inserted rows when other rows are skipped",
+         %{org1: org1} do
+      assert %Ash.BulkResult{status: :success, records: [skipped, inserted]} =
+               Ash.bulk_create(
+                 [
+                   %{id: org1.id, name: "should_not_update"},
+                   %{name: "inserted_in_conditional_upsert"}
+                 ],
+                 Org,
+                 :create,
+                 upsert?: true,
+                 upsert_fields: [:name],
+                 upsert_condition: Ash.Expr.expr(name == "no_such_name"),
+                 return_skipped_upsert?: true,
+                 return_records?: true,
+                 return_errors?: true,
+                 authorize?: false
+               )
+
+      assert skipped.id == org1.id
+      assert skipped.name == "test1"
+      assert Ash.Resource.get_metadata(skipped, :upsert_skipped) == true
+
+      assert inserted.name == "inserted_in_conditional_upsert"
+      assert Ash.Resource.get_metadata(inserted, :upsert_action) == :insert
+      assert schema_exists?(tenant(inserted))
+    end
+
+    test "bulk upsert creates tenants when return_records?: false or action_select omits template fields",
+         %{org1: org1} do
+      new_id_1 = Ash.UUID.generate()
+
+      assert %Ash.BulkResult{status: :success, records: nil} =
+               Ash.bulk_create(
+                 [
+                   %{id: org1.id, name: "updated_without_return"},
+                   %{id: new_id_1, name: "inserted_without_return"}
+                 ],
+                 Org,
+                 :create,
+                 upsert?: true,
+                 upsert_fields: [:name],
+                 return_records?: false,
+                 return_errors?: true,
+                 authorize?: false
+               )
+
+      assert schema_exists?("org_#{new_id_1}")
+
+      assert %{name: "updated_without_return"} =
+               Ash.get!(Org, org1.id, tenant: org1, authorize?: false)
+
+      new_id_2 = Ash.UUID.generate()
+
+      assert %Ash.BulkResult{status: :success, records: [_, _]} =
+               Ash.bulk_create(
+                 [
+                   %{id: org1.id, name: "updated_with_select"},
+                   %{id: new_id_2, name: "inserted_with_select"}
+                 ],
+                 Org,
+                 :create,
+                 upsert?: true,
+                 upsert_fields: [:name],
+                 select: [:name],
+                 return_records?: true,
+                 return_errors?: true,
+                 authorize?: false
+               )
+
+      assert schema_exists?("org_#{new_id_2}")
+    end
+
+    test "single-row upsert creates tenant on insert and skips tenant creation on update" do
+      created =
+        Ash.create!(
+          CreateOnlyTenantOrg,
+          %{name: "single_created"},
+          upsert?: true,
+          upsert_fields: [:name]
+        )
+
+      assert Ash.Resource.get_metadata(created, :upsert_action) == :insert
+      assert schema_exists?("org_#{created.id}")
+
+      updated =
+        Ash.create!(
+          CreateOnlyTenantOrg,
+          %{id: created.id, name: "single_updated"},
+          upsert?: true,
+          upsert_fields: [:name]
+        )
+
+      assert updated.id == created.id
+      assert updated.name == "single_updated"
+      assert Ash.Resource.get_metadata(updated, :upsert_action) == :update
+    end
+
+    test "bulk upsert creates tenant for newly inserted row when include_upsert_action? is false" do
+      Application.put_env(:ash_postgres, :test_include_upsert_action?, false)
+      on_exit(fn -> Application.delete_env(:ash_postgres, :test_include_upsert_action?) end)
+
+      assert %Ash.BulkResult{status: :success, records: [inserted]} =
+               Ash.bulk_create(
+                 [%{name: "inserted_without_xmax"}],
+                 Org,
+                 :create,
+                 upsert?: true,
+                 upsert_fields: [:name],
+                 return_records?: true,
+                 return_errors?: true,
+                 authorize?: false
+               )
+
+      refute Map.has_key?(inserted.__metadata__, :upsert_action)
+      assert schema_exists?(tenant(inserted))
+    end
+  end
 end

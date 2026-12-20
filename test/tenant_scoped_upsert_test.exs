@@ -21,6 +21,8 @@ defmodule AshPostgres.Test.TenantScopedUpsertTest do
 
   use AshPostgres.RepoCase, async: false
 
+  require Ash.Expr
+
   defmodule Domain do
     use Ash.Domain
 
@@ -61,8 +63,8 @@ defmodule AshPostgres.Test.TenantScopedUpsertTest do
       defaults([:read, :destroy, create: :*, update: :*])
 
       create :import do
-        accept([:org_id, :name])
-        change(set_attribute(:status, "activated"))
+        accept([:org_id, :name, :status])
+        change(set_attribute(:status, "activated"), where: [attribute_equals(:status, nil)])
         upsert?(true)
         upsert_identity(:unique_name_per_org)
         upsert_fields([:status])
@@ -93,5 +95,61 @@ defmodule AshPostgres.Test.TenantScopedUpsertTest do
       Record
       |> Ash.Changeset.for_create(:import, %{org_id: org1, name: "alice"})
       |> Ash.create!()
+  end
+
+  test "bulk upsert with global?: true attribute multitenancy returns records for every org" do
+    org1 = Ash.UUID.generate()
+    org2 = Ash.UUID.generate()
+
+    %Ash.BulkResult{records: records, errors: []} =
+      Ash.bulk_create!(
+        [
+          %{org_id: org1, name: "shared", status: "first"},
+          %{org_id: org2, name: "shared", status: "second"}
+        ],
+        Record,
+        :import,
+        return_records?: true,
+        return_errors?: true,
+        sorted?: true
+      )
+
+    assert Enum.map(records, &{&1.org_id, &1.status}) == [
+             {org1, "first"},
+             {org2, "second"}
+           ]
+  end
+
+  test "conditional bulk upsert with global?: true attribute multitenancy keeps org_id in correlation keys" do
+    org1 = Ash.UUID.generate()
+    org2 = Ash.UUID.generate()
+
+    existing1 =
+      Record
+      |> Ash.Changeset.for_create(:import, %{org_id: org1, name: "shared", status: "done"})
+      |> Ash.create!()
+
+    existing2 =
+      Record
+      |> Ash.Changeset.for_create(:import, %{org_id: org2, name: "shared", status: "pending"})
+      |> Ash.create!()
+
+    %Ash.BulkResult{records: records, errors: []} =
+      Ash.bulk_create!(
+        [
+          %{org_id: org1, name: "shared", status: "done"},
+          %{org_id: org2, name: "shared", status: "done"}
+        ],
+        Record,
+        :import,
+        upsert_condition: Ash.Expr.expr(status != upsert_conflict(:status)),
+        return_records?: true,
+        return_errors?: true,
+        sorted?: true
+      )
+
+    assert [%{id: id, org_id: ^org2, status: "done"}] = records
+    assert id == existing2.id
+    refute id == existing1.id
   end
 end
