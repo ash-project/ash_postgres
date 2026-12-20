@@ -2728,35 +2728,12 @@ defmodule AshPostgres.DataLayer do
       conditional_upsert? =
         options[:upsert?] && match?(%{wheres: [_ | _]}, opts[:on_conflict])
 
+      manage_tenant_create? = AshPostgres.DataLayer.Info.manage_tenant_create?(resource)
+
       opts =
-        if options.return_records? do
-          returning =
-            case options[:action_select] do
-              nil -> true
-              [] -> Ash.Resource.Info.primary_key(resource)
-              fields -> fields
-            end
-
-          # Only conditional bulk upserts (`DO UPDATE ... WHERE`) can skip rows and fall back to
-          # key-based correlation, so only they need unselected identity keys read back in
-          # `RETURNING`. `Ash.Actions.Helpers.select/2` masks any extra fields out afterwards.
-          # Identity keys that aren't attributes (e.g. a calculation identity) have no column to
-          # return and are left out.
-          returning =
-            if conditional_upsert? && !options[:single?] && is_list(returning) do
-              correlation_keys =
-                resource
-                |> upsert_correlation_keys(options)
-                |> Enum.filter(&Ash.Resource.Info.attribute(resource, &1))
-
-              Enum.uniq(returning ++ correlation_keys)
-            else
-              returning
-            end
-
-          Keyword.put(opts, :returning, returning)
-        else
-          opts
+        case bulk_create_returning(resource, options, conditional_upsert?, manage_tenant_create?) do
+          nil -> opts
+          returning -> Keyword.put(opts, :returning, returning)
         end
 
       create_atomics = Map.get(Enum.at(changesets, 0), :create_atomics, [])
@@ -2828,30 +2805,40 @@ defmodule AshPostgres.DataLayer do
           :ok
 
         {_, results} ->
-          if options[:single?] do
-            Enum.each(results, &maybe_create_tenant!(resource, &1))
+          if options.return_records? do
+            outcome =
+              if options[:single?] do
+                {:ok, results}
+              else
+                case zip_tag_exact(results, changesets, []) do
+                  {:ok, tagged} ->
+                    {:ok, tagged}
 
-            {:ok, results}
-          else
-            case zip_tag_exact(results, changesets, []) do
-              {:ok, tagged} ->
-                if !options[:upsert?] &&
-                     AshPostgres.DataLayer.Info.manage_tenant_create?(resource) do
-                  Enum.each(tagged, &maybe_create_tenant!(resource, &1))
+                  :mismatch when conditional_upsert? ->
+                    correlate_skipped_upserts(resource, changesets, results, options)
+
+                  :mismatch ->
+                    {:error,
+                     Ash.Error.Changes.InvalidChanges.exception(
+                       message:
+                         "bulk create returned a different number of rows than input changesets (for example, a BEFORE trigger suppressed a row)"
+                     )}
                 end
+              end
 
-                {:ok, tagged}
+            with {:ok, records} <- outcome do
+              if manage_tenant_create? do
+                maybe_create_tenants!(resource, records)
+              end
 
-              :mismatch when conditional_upsert? ->
-                correlate_skipped_upserts(resource, changesets, results, options)
-
-              :mismatch ->
-                {:error,
-                 Ash.Error.Changes.InvalidChanges.exception(
-                   message:
-                     "bulk create returned a different number of rows than input changesets (for example, a BEFORE trigger suppressed a row)"
-                 )}
+              {:ok, records}
             end
+          else
+            if manage_tenant_create? do
+              maybe_create_tenants!(resource, results)
+            end
+
+            :ok
           end
       end
     rescue
@@ -2875,6 +2862,78 @@ defmodule AshPostgres.DataLayer do
           resource
         )
     end
+  end
+
+  defp bulk_create_returning(resource, options, conditional_upsert?, manage_tenant_create?) do
+    cond do
+      options.return_records? ->
+        returning =
+          case options[:action_select] do
+            nil -> true
+            [] -> Ash.Resource.Info.primary_key(resource)
+            fields -> fields
+          end
+
+        # Only conditional bulk upserts (`DO UPDATE ... WHERE`) can skip rows and fall back to
+        # key-based correlation, so only they need unselected identity keys read back in
+        # `RETURNING`. `Ash.Actions.Helpers.select/2` masks any extra fields out afterwards.
+        # Identity keys that aren't attributes (e.g. a calculation identity) have no column to
+        # return and are left out.
+        returning =
+          if conditional_upsert? && !options[:single?] && is_list(returning) do
+            correlation_keys =
+              resource
+              |> upsert_correlation_keys(options)
+              |> Enum.filter(&Ash.Resource.Info.attribute(resource, &1))
+
+            Enum.uniq(returning ++ correlation_keys)
+          else
+            returning
+          end
+
+        if manage_tenant_create? && is_list(returning) do
+          Enum.uniq(returning ++ manage_tenant_template_fields(resource))
+        else
+          returning
+        end
+
+      manage_tenant_create? ->
+        case manage_tenant_template_fields(resource) do
+          [] ->
+            case Ash.Resource.Info.primary_key(resource) do
+              [] -> true
+              pkey -> pkey
+            end
+
+          fields ->
+            fields
+        end
+
+      true ->
+        nil
+    end
+  end
+
+  defp manage_tenant_template_fields(resource) do
+    resource
+    |> AshPostgres.DataLayer.Info.manage_tenant_template()
+    |> Enum.filter(&(is_atom(&1) && Ash.Resource.Info.attribute(resource, &1)))
+  end
+
+  defp maybe_create_tenants!(resource, results) do
+    Enum.each(results, fn result ->
+      if should_create_tenant?(result) do
+        maybe_create_tenant!(resource, result)
+      end
+    end)
+  end
+
+  # Create tenant schemas only for rows inserted by this statement, skipping rows updated or
+  # reloaded as skipped by an upsert. When `:upsert_action` metadata is unavailable (e.g.
+  # `include_upsert_action?: false` or a view), fall back to creating tenants for returned rows.
+  defp should_create_tenant?(result) do
+    Ash.Resource.get_metadata(result, :upsert_skipped) != true &&
+      Ash.Resource.get_metadata(result, :upsert_action) != :update
   end
 
   # The keys `bulk_create/3` uses to pair returned rows back up with their changesets when
