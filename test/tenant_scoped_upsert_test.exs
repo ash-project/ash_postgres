@@ -152,4 +152,43 @@ defmodule AshPostgres.Test.TenantScopedUpsertTest do
     assert id == existing2.id
     refute id == existing1.id
   end
+
+  test "conditional bulk upsert with global?: true attribute multitenancy reloads each org's own skipped row" do
+    org1 = Ash.UUID.generate()
+    org2 = Ash.UUID.generate()
+
+    existing1 =
+      Record
+      |> Ash.Changeset.for_create(:import, %{org_id: org1, name: "shared", status: "done"})
+      |> Ash.create!()
+
+    existing2 =
+      Record
+      |> Ash.Changeset.for_create(:import, %{org_id: org2, name: "shared", status: "pending"})
+      |> Ash.create!()
+
+    %Ash.BulkResult{records: records, errors: []} =
+      Ash.bulk_create!(
+        [
+          %{org_id: org1, name: "shared", status: "done"},
+          %{org_id: org2, name: "shared", status: "done"}
+        ],
+        Record,
+        :import,
+        upsert_condition: Ash.Expr.expr(status != upsert_conflict(:status)),
+        return_records?: true,
+        return_skipped_upsert?: true,
+        return_errors?: true,
+        sorted?: true
+      )
+
+    assert [skipped1, updated2] = records
+    assert skipped1.id == existing1.id
+    assert skipped1.org_id == org1
+    assert Ash.Resource.get_metadata(skipped1, :upsert_skipped) == true
+    assert updated2.id == existing2.id
+    assert updated2.org_id == org2
+    assert updated2.status == "done"
+    refute Ash.Resource.get_metadata(updated2, :upsert_skipped)
+  end
 end
