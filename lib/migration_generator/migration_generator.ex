@@ -1713,11 +1713,17 @@ defmodule AshPostgres.MigrationGenerator do
         streamline(rest, [add | acc])
 
       {alter, index} ->
-        # Merging pulls the alter's reference up to the add's position, so it
-        # must not jump over an operation the toposort deliberately placed
-        # before it — e.g. the AddAttribute for a composite FK's `match_with`
-        # source column (issue #805).
-        alter_requires = MapSet.new(OperationDeps.requires(alter))
+        # Merging replaces `add` and `alter` with an inline `AddAttribute` carrying
+        # `references:` at `add`'s position, so check the merged `AddAttribute`'s own
+        # dependency requirements rather than `alter`'s (whose same-table
+        # `:table_columns_added` barrier only exists to keep unmerged alters out of
+        # `create table`). Any real SQL dependency provided by an intervening op
+        # (such as `:column_ready` for a composite FK's `match_with` source column
+        # or `:unique_index_created` for a referenced unique index) still blocks
+        # merging (issue #805).
+        new_attribute = Map.put(add.attribute, :references, alter.new_attribute.references)
+        merged = %{add | attribute: new_attribute}
+        merged_requires = MapSet.new(OperationDeps.requires(merged))
 
         safe_to_merge? =
           same_table_prefix
@@ -1725,12 +1731,11 @@ defmodule AshPostgres.MigrationGenerator do
           |> Enum.all?(fn op ->
             op
             |> OperationDeps.provides()
-            |> Enum.all?(&(not MapSet.member?(alter_requires, &1)))
+            |> Enum.all?(&(not MapSet.member?(merged_requires, &1)))
           end)
 
         if safe_to_merge? do
-          new_attribute = Map.put(add.attribute, :references, alter.new_attribute.references)
-          streamline(List.delete_at(rest, index), [%{add | attribute: new_attribute} | acc])
+          streamline(List.delete_at(rest, index), [merged | acc])
         else
           streamline(rest, [add | acc])
         end
