@@ -741,6 +741,88 @@ defmodule AshPostgres.DevMigrationsTest do
       refute table_exists?("early_invites")
       refute table_exists?("later_plans")
     end
+
+    test "belongs_to followed by regular attributes still streamlines inline into create table",
+         %{snapshot_path: snapshot_path} do
+      defresource StreamlineOwner do
+        postgres do
+          table "a_streamline_owners"
+          repo(AshPostgres.DevTestRepo)
+        end
+
+        actions do
+          defaults([:create, :read, :update, :destroy])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:name, :string, public?: true)
+        end
+      end
+
+      defresource StreamlineItem do
+        postgres do
+          table "b_streamline_items"
+          repo(AshPostgres.DevTestRepo)
+        end
+
+        actions do
+          defaults([:create, :read, :update, :destroy])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+        end
+
+        relationships do
+          belongs_to(:parent, __MODULE__, allow_nil?: true, public?: true)
+          belongs_to(:owner, StreamlineOwner, allow_nil?: false, public?: true)
+        end
+
+        attributes do
+          attribute(:title, :string, public?: true)
+        end
+      end
+
+      defdomain([StreamlineOwner, StreamlineItem])
+
+      File.rm_rf!(Path.join(snapshot_path, "dev_test_repo/multitenant_orgs"))
+
+      on_exit(fn ->
+        AshPostgres.DevTestRepo.query!(
+          ~s(DROP TABLE IF EXISTS "b_streamline_items", "a_streamline_owners" CASCADE)
+        )
+      end)
+
+      migrations_path = AshPostgres.TestPaths.path(["dev_test_repo", "migrations"])
+      existing_files = Path.wildcard(Path.join(migrations_path, "**/*.exs"))
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migrations_path,
+        auto_name: true
+      )
+
+      assert [new_file] = Path.wildcard(Path.join(migrations_path, "**/*.exs")) -- existing_files
+      contents = File.read!(new_file)
+      [up_side, _down_side] = String.split(contents, "def down", parts: 2)
+
+      assert [[create_block]] =
+               Regex.scan(~r/create table\(:b_streamline_items.*?\) do.*?end/s, up_side)
+
+      assert create_block =~ ~r/add\s*\(?\s*:owner_id,\s*references\(:a_streamline_owners/
+      assert create_block =~ ~r/add\s*\(?\s*:parent_id,\s*references\(:b_streamline_items/
+      assert create_block =~ ~r/add\s*\(?\s*:title,/
+      refute up_side =~ "alter table(:b_streamline_items)"
+
+      migrate(existing_files |> Enum.sort() |> List.last())
+      assert table_exists?("a_streamline_owners")
+      assert table_exists?("b_streamline_items")
+
+      rollback_file(new_file)
+      refute table_exists?("b_streamline_items")
+      refute table_exists?("a_streamline_owners")
+    end
   end
 
   defp rollback_file(file) do

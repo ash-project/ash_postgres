@@ -617,7 +617,25 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
       |> Enum.map(&normalize_column/1)
       |> Enum.reject(&(&1 == normalize_column(attribute.source)))
 
-    [{:table_columns_added, key(table, schema)}] ++
+    dest_key = key(table, schema)
+    own_key = key(own_table, own_schema)
+
+    # A cross-table FK must wait until the referenced table finishes all of its
+    # non-referencing AddAttribute operations so the FK cannot land between them
+    # and split the referenced table's `create table`. For a self-referencing FK
+    # (`dest_key == own_key`), an unmerged `AlterAttribute` already requires
+    # `{:table_columns_added, own_key}` directly, while an inline `AddAttribute`
+    # inside `create table` cannot split its own table and already requires every
+    # referenced/source column individually via `:column_ready` and
+    # `:unique_index_created`.
+    dest_columns_added =
+      if dest_key == own_key do
+        []
+      else
+        [{:table_columns_added, dest_key}]
+      end
+
+    dest_columns_added ++
       Enum.map(destination_columns, &{:column_ready, key(table, schema, &1)}) ++
       [{:unique_index_created, key(table, schema, column_set)}] ++
       Enum.map(source_columns, &{:column_ready, key(own_table, own_schema, &1)})
