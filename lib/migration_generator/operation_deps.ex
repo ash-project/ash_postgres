@@ -81,6 +81,14 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
 
   - `:table_ready` — the table exists (`CreateTable`/`RenameTable`/
     `MoveTableSchema`).
+  - `:table_columns_added`: every non-referencing `AddAttribute` for this table
+    has run. Required by same-table column alterations, primary key additions,
+    index creations, and cross-table foreign keys so a fresh table's
+    `CreateTable` and all of its column additions (including composite primary
+    key columns) stay together in one `create table` phase instead of being
+    split by an interleaved alter, index, or foreign key. Because `AddAttribute`
+    without `references:` only requires `:table_ready`, this fact cannot
+    introduce a cycle with self-referencing or mutual foreign keys.
   - `:table_columns_settled` — every attribute add/alter/rename/remove for
     this table has already run — a conservative margin for consumers whose
     raw SQL (a filtered unique index's `where`, a custom index's expression,
@@ -179,10 +187,17 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
         [{:table_ready, key(table, schema)}] ++ structure_ready_facts(table, schema)
 
       %Operation.AddAttribute{table: table, schema: schema, attribute: attribute} ->
+        added_fact =
+          if is_nil(Map.get(attribute, :references)) do
+            [{:table_columns_added, key(table, schema)}]
+          else
+            []
+          end
+
         [
           {:column_ready, key(table, schema, attribute.source)},
           {:table_columns_settled, key(table, schema)}
-        ] ++ structure_ready_facts(table, schema)
+        ] ++ added_fact ++ structure_ready_facts(table, schema)
 
       %Operation.RenameAttribute{
         table: table,
@@ -347,9 +362,12 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
       # it floats ahead of the add. Vacuous for pre-existing keys, and no cycle. On a
       # temporal resource the key also covers the period column.
       %Operation.AddPrimaryKey{table: table, schema: schema, keys: keys} = op ->
-        keys
-        |> Enum.concat(temporal_key_columns(op))
-        |> Enum.map(&{:column_ready, key(table, schema, &1)})
+        [
+          {:table_columns_added, key(table, schema)}
+          | keys
+            |> Enum.concat(temporal_key_columns(op))
+            |> Enum.map(&{:column_ready, key(table, schema, &1)})
+        ]
 
       %Operation.AlterAttribute{
         table: table,
@@ -375,6 +393,7 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
 
         [
           {:table_ready, key(table, schema)},
+          {:table_columns_added, key(table, schema)},
           {:column_ready, key(table, schema, old_attribute.source)},
           {:column_ready, key(table, schema, new_attribute.source)}
         ] ++
@@ -388,6 +407,7 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
       } ->
         [
           {:table_ready, key(table, schema)},
+          {:table_columns_added, key(table, schema)},
           {:column_ready, key(table, schema, column)}
         ]
 
@@ -438,7 +458,11 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
           |> Enum.concat(temporal_key_columns(op))
           |> Enum.map(&{:column_ready, key(table, schema, &1)})
 
-        base = [{:table_ready, key(table, schema)} | column_requirements]
+        base =
+          [
+            {:table_ready, key(table, schema)},
+            {:table_columns_added, key(table, schema)}
+          ] ++ column_requirements
 
         # `where`/`base_filter` on a unique index (e.g. a soft-delete scoped
         # identity filtering on `archived_at IS NULL`) can reference columns
@@ -487,7 +511,11 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
               [{:table_columns_settled, key(table, schema)}]
           end
 
-        base = [{:table_ready, key(table, schema)} | column_requirements]
+        base =
+          [
+            {:table_ready, key(table, schema)},
+            {:table_columns_added, key(table, schema)}
+          ] ++ column_requirements
 
         # a `RemoveCustomIndex` sharing this index's name must run first —
         # Postgres can't create an index under a name that's still in use
@@ -589,7 +617,8 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
       |> Enum.map(&normalize_column/1)
       |> Enum.reject(&(&1 == normalize_column(attribute.source)))
 
-    Enum.map(destination_columns, &{:column_ready, key(table, schema, &1)}) ++
+    [{:table_columns_added, key(table, schema)}] ++
+      Enum.map(destination_columns, &{:column_ready, key(table, schema, &1)}) ++
       [{:unique_index_created, key(table, schema, column_set)}] ++
       Enum.map(source_columns, &{:column_ready, key(own_table, own_schema, &1)})
   end

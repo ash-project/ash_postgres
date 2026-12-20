@@ -551,6 +551,196 @@ defmodule AshPostgres.DevMigrationsTest do
       refute column_exists?("rename_items", "name")
       assert column_exists?("rename_items", "title")
     end
+
+    test "composite primary key with an identity and self-reference keeps all PK columns in create table",
+         %{snapshot_path: snapshot_path} do
+      defresource PhaseTemplate do
+        postgres do
+          table "phase_templates"
+          repo(AshPostgres.DevTestRepo)
+        end
+
+        actions do
+          defaults([:create, :read, :update, :destroy])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+        end
+      end
+
+      defresource PhaseStep do
+        postgres do
+          table "phase_steps"
+          repo(AshPostgres.DevTestRepo)
+        end
+
+        actions do
+          defaults([:create, :read, :update, :destroy])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+        end
+      end
+
+      defresource TemplatePhaseEntry do
+        postgres do
+          table "template_phase_entries"
+          repo(AshPostgres.DevTestRepo)
+        end
+
+        actions do
+          defaults([:create, :read, :update, :destroy])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:name, :string, allow_nil?: false, public?: true)
+        end
+
+        identities do
+          identity(:unique_id, [:id])
+        end
+
+        relationships do
+          belongs_to(:template, PhaseTemplate,
+            primary_key?: true,
+            allow_nil?: false,
+            public?: true
+          )
+
+          belongs_to(:step, PhaseStep, primary_key?: true, allow_nil?: false, public?: true)
+
+          belongs_to :previous_entry, __MODULE__ do
+            source_attribute(:follows)
+            destination_attribute(:id)
+            attribute_writable?(true)
+            allow_nil?(true)
+            public?(true)
+          end
+        end
+      end
+
+      defdomain([PhaseTemplate, PhaseStep, TemplatePhaseEntry])
+
+      File.rm_rf!(Path.join(snapshot_path, "dev_test_repo/multitenant_orgs"))
+
+      on_exit(fn ->
+        AshPostgres.DevTestRepo.query!(
+          ~s(DROP TABLE IF EXISTS "template_phase_entries", "phase_steps", "phase_templates" CASCADE)
+        )
+      end)
+
+      migrations_path = AshPostgres.TestPaths.path(["dev_test_repo", "migrations"])
+      existing_files = Path.wildcard(Path.join(migrations_path, "**/*.exs"))
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migrations_path,
+        auto_name: true
+      )
+
+      assert [new_file] = Path.wildcard(Path.join(migrations_path, "**/*.exs")) -- existing_files
+      contents = File.read!(new_file)
+      [up_side, _down_side] = String.split(contents, "def down", parts: 2)
+
+      assert [[create_block]] =
+               Regex.scan(~r/create table\(:template_phase_entries.*?\) do.*?end/s, up_side)
+
+      assert create_block =~ ~r/add\s*\(?\s*:id,/
+      assert create_block =~ ~r/add\s*\(?\s*:template_id,/
+      assert create_block =~ ~r/add\s*\(?\s*:step_id,/
+      assert create_block =~ ~r/add\s*\(?\s*:follows,/
+
+      migrate(existing_files |> Enum.sort() |> List.last())
+      assert table_exists?("template_phase_entries")
+
+      rollback_file(new_file)
+      refute table_exists?("template_phase_entries")
+    end
+
+    test "a cross-table FK from an earlier resource does not split a later table's create table",
+         %{snapshot_path: snapshot_path} do
+      defresource LaterPlan do
+        postgres do
+          table "later_plans"
+          repo(AshPostgres.DevTestRepo)
+        end
+
+        actions do
+          defaults([:create, :read, :update, :destroy])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:code, :string, allow_nil?: false, public?: true)
+          attribute(:label, :string, public?: true)
+        end
+
+        identities do
+          identity(:unique_code, [:code])
+        end
+      end
+
+      defresource EarlyInvite do
+        postgres do
+          table "early_invites"
+          repo(AshPostgres.DevTestRepo)
+        end
+
+        actions do
+          defaults([:create, :read, :update, :destroy])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+        end
+
+        relationships do
+          belongs_to(:later_plan, LaterPlan, allow_nil?: false, public?: true)
+        end
+      end
+
+      defdomain([EarlyInvite, LaterPlan])
+
+      File.rm_rf!(Path.join(snapshot_path, "dev_test_repo/multitenant_orgs"))
+
+      on_exit(fn ->
+        AshPostgres.DevTestRepo.query!(
+          ~s(DROP TABLE IF EXISTS "early_invites", "later_plans" CASCADE)
+        )
+      end)
+
+      migrations_path = AshPostgres.TestPaths.path(["dev_test_repo", "migrations"])
+      existing_files = Path.wildcard(Path.join(migrations_path, "**/*.exs"))
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migrations_path,
+        auto_name: true
+      )
+
+      assert [new_file] = Path.wildcard(Path.join(migrations_path, "**/*.exs")) -- existing_files
+      contents = File.read!(new_file)
+      [up_side, _down_side] = String.split(contents, "def down", parts: 2)
+
+      assert [[create_block]] =
+               Regex.scan(~r/create table\(:later_plans.*?\) do.*?end/s, up_side)
+
+      assert create_block =~ ~r/add\s*\(?\s*:id,/
+      assert create_block =~ ~r/add\s*\(?\s*:code,/
+      assert create_block =~ ~r/add\s*\(?\s*:label,/
+      refute up_side =~ "alter table(:later_plans)"
+
+      migrate(existing_files |> Enum.sort() |> List.last())
+      assert table_exists?("early_invites")
+      assert table_exists?("later_plans")
+
+      rollback_file(new_file)
+      refute table_exists?("early_invites")
+      refute table_exists?("later_plans")
+    end
   end
 
   defp rollback_file(file) do

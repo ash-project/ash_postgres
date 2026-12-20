@@ -1057,4 +1057,145 @@ defmodule AshPostgres.MigrationGenerator.OperationDepsTest do
       assert add_index < pk_index
     end
   end
+
+  describe "table_columns_added" do
+    test "non-referencing AddAttribute provides table_columns_added while referencing AddAttribute does not" do
+      plain_add = %Operation.AddAttribute{
+        table: "items",
+        schema: nil,
+        attribute: %{source: :id}
+      }
+
+      ref_add = %Operation.AddAttribute{
+        table: "items",
+        schema: nil,
+        attribute: %{
+          source: :parent_id,
+          references: %{table: "items", destination_attribute: :id, schema: nil}
+        }
+      }
+
+      assert {:table_columns_added, {"public", "items"}} in OperationDeps.provides(plain_add)
+      refute {:table_columns_added, {"public", "items"}} in OperationDeps.provides(ref_add)
+    end
+
+    test "same-table AlterAttribute, AddUniqueIndex, and AddCustomIndex wait for all AddAttributes" do
+      create = %Operation.CreateTable{table: "template_phases", schema: nil}
+
+      add_pk_1 = %Operation.AddAttribute{
+        table: "template_phases",
+        schema: nil,
+        attribute: %{source: :template_id, primary_key?: true}
+      }
+
+      alter_fk = %Operation.AlterAttribute{
+        table: "template_phases",
+        schema: nil,
+        old_attribute: %{source: :template_id, primary_key?: true},
+        new_attribute: %{
+          source: :template_id,
+          primary_key?: true,
+          references: %{table: "templates", destination_attribute: :id, schema: nil}
+        }
+      }
+
+      add_pk_2 = %Operation.AddAttribute{
+        table: "template_phases",
+        schema: nil,
+        attribute: %{source: :phase_id, primary_key?: true}
+      }
+
+      add_unique = %Operation.AddUniqueIndex{
+        table: "template_phases",
+        schema: nil,
+        identity: %{keys: [:template_id], name: :unique_template}
+      }
+
+      add_custom = %Operation.AddCustomIndex{
+        table: "template_phases",
+        schema: nil,
+        index: %{fields: [:template_id], name: "idx_template_phases_template_id", unique: false}
+      }
+
+      # Interleaved on purpose: table_columns_added keeps all AddAttributes ahead
+      # of AlterAttribute and index operations on the same table.
+      sorted =
+        MigrationGenerator.toposort_operations([
+          create,
+          add_pk_1,
+          alter_fk,
+          add_unique,
+          add_custom,
+          add_pk_2
+        ])
+
+      add_pk_2_idx = Enum.find_index(sorted, &(&1 == add_pk_2))
+      alter_idx = Enum.find_index(sorted, &(&1 == alter_fk))
+      unique_idx = Enum.find_index(sorted, &(&1 == add_unique))
+      custom_idx = Enum.find_index(sorted, &(&1 == add_custom))
+
+      assert add_pk_2_idx < alter_idx
+      assert add_pk_2_idx < unique_idx
+      assert add_pk_2_idx < custom_idx
+    end
+
+    test "cross-table and self-referencing foreign keys require destination table_columns_added without cycling" do
+      create = %Operation.CreateTable{table: "plans", schema: nil}
+      add_id = %Operation.AddAttribute{table: "plans", schema: nil, attribute: %{source: :id}}
+
+      add_parent = %Operation.AddAttribute{
+        table: "plans",
+        schema: nil,
+        attribute: %{source: :parent_id}
+      }
+
+      add_unique = %Operation.AddUniqueIndex{
+        table: "plans",
+        schema: nil,
+        identity: %{keys: [:id], name: :unique_id}
+      }
+
+      self_fk = %Operation.AlterAttribute{
+        table: "plans",
+        schema: nil,
+        old_attribute: %{source: :parent_id},
+        new_attribute: %{
+          source: :parent_id,
+          references: %{table: "plans", destination_attribute: :id, schema: nil}
+        }
+      }
+
+      cross_fk = %Operation.AlterAttribute{
+        table: "invites",
+        schema: nil,
+        old_attribute: %{source: :plan_id},
+        new_attribute: %{
+          source: :plan_id,
+          references: %{table: "plans", destination_attribute: :id, schema: nil}
+        }
+      }
+
+      assert {:table_columns_added, {"public", "plans"}} in OperationDeps.requires(cross_fk)
+      assert {:table_columns_added, {"public", "plans"}} in OperationDeps.requires(self_fk)
+
+      sorted =
+        MigrationGenerator.toposort_operations([
+          cross_fk,
+          create,
+          add_id,
+          self_fk,
+          add_unique,
+          add_parent
+        ])
+
+      add_parent_idx = Enum.find_index(sorted, &(&1 == add_parent))
+      unique_idx = Enum.find_index(sorted, &(&1 == add_unique))
+      self_fk_idx = Enum.find_index(sorted, &(&1 == self_fk))
+      cross_fk_idx = Enum.find_index(sorted, &(&1 == cross_fk))
+
+      assert add_parent_idx < unique_idx
+      assert unique_idx < self_fk_idx
+      assert add_parent_idx < cross_fk_idx
+    end
+  end
 end
