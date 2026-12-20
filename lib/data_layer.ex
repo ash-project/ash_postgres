@@ -2664,40 +2664,6 @@ defmodule AshPostgres.DataLayer do
     repo = AshSql.dynamic_repo(resource, AshPostgres.SqlImplementation, Enum.at(changesets, 0))
 
     opts = AshSql.repo_opts(repo, AshPostgres.SqlImplementation, nil, options[:tenant], resource)
-
-    opts =
-      if options.return_records? do
-        returning =
-          case options[:action_select] do
-            nil -> true
-            [] -> Ash.Resource.Info.primary_key(resource)
-            fields -> fields
-          end
-
-        # Upserts pair each returned row back up with its changeset by the upsert identity's
-        # keys, so those keys have to be read back even when the action's select doesn't ask
-        # for them - otherwise nothing correlates and every record is dropped from the
-        # result while still being written. `Ash.Actions.Helpers.select/2` masks the extra
-        # fields out of the records afterwards, so this doesn't widen what callers observe.
-        # Identity keys that aren't attributes (an identity over a calculation, e.g.
-        # `upper(thing)`) have no column to return and are left out.
-        returning =
-          if options[:upsert?] && is_list(returning) do
-            correlation_keys =
-              resource
-              |> upsert_correlation_keys(options)
-              |> Enum.filter(&Ash.Resource.Info.attribute(resource, &1))
-
-            Enum.uniq(returning ++ correlation_keys)
-          else
-            returning
-          end
-
-        Keyword.put(opts, :returning, returning)
-      else
-        opts
-      end
-
     source = resolve_source(resource, Enum.at(changesets, 0))
 
     # Upserts run as `INSERT ... ON CONFLICT DO UPDATE` (see `AshPostgres.Upsert`): the only
@@ -2755,6 +2721,40 @@ defmodule AshPostgres.DataLayer do
               options[:upsert_keys] || Ash.Resource.Info.primary_key(resource)
             )
           )
+        else
+          opts
+        end
+
+      conditional_upsert? =
+        options[:upsert?] && match?(%{wheres: [_ | _]}, opts[:on_conflict])
+
+      opts =
+        if options.return_records? do
+          returning =
+            case options[:action_select] do
+              nil -> true
+              [] -> Ash.Resource.Info.primary_key(resource)
+              fields -> fields
+            end
+
+          # Only conditional bulk upserts (`DO UPDATE ... WHERE`) can skip rows and fall back to
+          # key-based correlation, so only they need unselected identity keys read back in
+          # `RETURNING`. `Ash.Actions.Helpers.select/2` masks any extra fields out afterwards.
+          # Identity keys that aren't attributes (e.g. a calculation identity) have no column to
+          # return and are left out.
+          returning =
+            if conditional_upsert? && !options[:single?] && is_list(returning) do
+              correlation_keys =
+                resource
+                |> upsert_correlation_keys(options)
+                |> Enum.filter(&Ash.Resource.Info.attribute(resource, &1))
+
+              Enum.uniq(returning ++ correlation_keys)
+            else
+              returning
+            end
+
+          Keyword.put(opts, :returning, returning)
         else
           opts
         end
@@ -2823,87 +2823,6 @@ defmodule AshPostgres.DataLayer do
           repo.insert_all(source, ecto_changesets, opts)
         end
 
-      identity = options[:identity]
-      keys = upsert_correlation_keys(resource, options)
-
-      all_returned? =
-        case result do
-          {_, results} when is_list(results) -> length(results) == length(changesets)
-          _ -> false
-        end
-
-      # if it's single the return_skipped_upsert? is handled at the
-      # call site https://github.com/ash-project/ash_postgres/blob/0b21d4a99cc3f6d8676947e291ac9b9d57ad6e2e/lib/data_layer.ex#L3046-L3046
-      result =
-        if options[:upsert?] && options[:return_skipped_upsert?] && !options[:single?] &&
-             !all_returned? do
-          [changeset | _] = changesets
-
-          results_by_identity =
-            result
-            |> elem(1)
-            |> List.wrap()
-            |> Enum.into(%{}, fn r ->
-              {Map.take(r, keys), r}
-            end)
-
-          skipped_filter =
-            changesets
-            |> Enum.filter(fn changeset ->
-              not Map.has_key?(
-                results_by_identity,
-                changeset_correlation_key(changeset, keys)
-              )
-            end)
-            |> Enum.map(fn changeset ->
-              changeset.attributes
-              |> Map.take(keys)
-              |> Keyword.new()
-            end)
-
-          skipped_upserts =
-            case skipped_filter do
-              [] ->
-                # No skipped records to query for
-                %{}
-
-              skipped_filter ->
-                ash_query =
-                  resource
-                  |> Ash.Query.do_filter(or: skipped_filter)
-                  |> then(fn
-                    query when is_nil(identity) or is_nil(identity.where) -> query
-                    query -> Ash.Query.do_filter(query, identity.where)
-                  end)
-                  |> Ash.Query.set_tenant(changeset.tenant)
-                  |> filter_by_attribute_tenant(changeset.tenant)
-
-                with {:ok, ecto_query} <- Ash.Query.data_layer_query(ash_query),
-                     {:ok, results} <- run_query(ecto_query, resource) do
-                  results
-                  |> Enum.map(fn result ->
-                    Ash.Resource.put_metadata(result, :upsert_skipped, true)
-                  end)
-                  |> Enum.reduce(%{}, fn r, acc ->
-                    Map.put(acc, Map.take(r, keys), r)
-                  end)
-                end
-            end
-
-          results =
-            changesets
-            |> Enum.map(fn changeset ->
-              identity = changeset_correlation_key(changeset, keys)
-
-              Map.get(results_by_identity, identity, Map.get(skipped_upserts, identity))
-            end)
-            |> Enum.filter(& &1)
-
-          {length(results), results}
-        else
-          result
-        end
-
       case result do
         {_, nil} ->
           :ok
@@ -2914,48 +2833,25 @@ defmodule AshPostgres.DataLayer do
 
             {:ok, results}
           else
-            results =
-              if !options[:upsert?] || length(results) == length(changesets) do
-                results
-                |> Enum.zip(changesets)
-                |> Enum.map(fn {result, changeset} ->
-                  if !options[:upsert?] do
-                    maybe_create_tenant!(resource, result)
-                  end
+            case zip_tag_exact(results, changesets, []) do
+              {:ok, tagged} ->
+                if !options[:upsert?] &&
+                     AshPostgres.DataLayer.Info.manage_tenant_create?(resource) do
+                  Enum.each(tagged, &maybe_create_tenant!(resource, &1))
+                end
 
-                  # Compatibility fallback
-                  Ash.Resource.put_metadata(
-                    result,
-                    :bulk_action_ref,
-                    changeset.context[:bulk_create][:ref]
-                  )
-                end)
-              else
-                results_by_identity =
-                  results
-                  |> Enum.into(%{}, fn r ->
-                    {Map.take(r, keys), r}
-                  end)
+                {:ok, tagged}
 
-                changesets
-                |> Enum.map(fn changeset ->
-                  identity = changeset_correlation_key(changeset, keys)
+              :mismatch when conditional_upsert? ->
+                correlate_skipped_upserts(resource, changesets, results, options)
 
-                  result_for_changeset = Map.get(results_by_identity, identity)
-
-                  if result_for_changeset do
-                    # Compatibility fallback
-                    Ash.Resource.put_metadata(
-                      result_for_changeset,
-                      :bulk_action_ref,
-                      changeset.context[:bulk_create][:ref]
-                    )
-                  end
-                end)
-                |> Enum.filter(& &1)
-              end
-
-            {:ok, results}
+              :mismatch ->
+                {:error,
+                 Ash.Error.Changes.InvalidChanges.exception(
+                   message:
+                     "bulk create returned a different number of rows than input changesets (for example, a BEFORE trigger suppressed a row)"
+                 )}
+            end
           end
       end
     rescue
@@ -3002,6 +2898,109 @@ defmodule AshPostgres.DataLayer do
   # defaulting the unset ones to `nil`, so both sides have the same shape.
   defp changeset_correlation_key(changeset, keys) do
     Map.new(keys, fn key -> {key, Map.get(changeset.attributes, key)} end)
+  end
+
+  # Single-pass zip and `:bulk_action_ref` tagging without counting either list. Succeeds iff
+  # `results` and `changesets` have the exact same length; otherwise stops as soon as either list
+  # ends so conditional upserts fall back to skipped-row correlation and unconditional creates
+  # report unexpected row suppression instead of silently mis-assigning refs.
+  defp zip_tag_exact([], [], acc), do: {:ok, Enum.reverse(acc)}
+
+  defp zip_tag_exact([result | rest_results], [changeset | rest_changesets], acc) do
+    tagged =
+      Ash.Resource.put_metadata(
+        result,
+        :bulk_action_ref,
+        changeset.context[:bulk_create][:ref]
+      )
+
+    zip_tag_exact(rest_results, rest_changesets, [tagged | acc])
+  end
+
+  defp zip_tag_exact(_, _, _), do: :mismatch
+
+  defp correlate_skipped_upserts(resource, changesets, results, options) do
+    identity = options[:identity]
+    keys = upsert_correlation_keys(resource, options)
+
+    results_by_identity =
+      Enum.into(results, %{}, fn r ->
+        {Map.take(r, keys), r}
+      end)
+
+    skipped_upserts =
+      if options[:return_skipped_upsert?] do
+        reload_skipped_upserts_by_key(resource, changesets, results_by_identity, keys, identity)
+      else
+        %{}
+      end
+
+    case skipped_upserts do
+      {:error, error} ->
+        {:error, error}
+
+      skipped_upserts ->
+        tagged =
+          changesets
+          |> Enum.map(fn changeset ->
+            key = changeset_correlation_key(changeset, keys)
+
+            case Map.get(results_by_identity, key, Map.get(skipped_upserts, key)) do
+              nil ->
+                nil
+
+              record ->
+                Ash.Resource.put_metadata(
+                  record,
+                  :bulk_action_ref,
+                  changeset.context[:bulk_create][:ref]
+                )
+            end
+          end)
+          |> Enum.filter(& &1)
+
+        {:ok, tagged}
+    end
+  end
+
+  defp reload_skipped_upserts_by_key(resource, changesets, results_by_identity, keys, identity) do
+    [changeset | _] = changesets
+
+    skipped_filter =
+      changesets
+      |> Enum.filter(fn cs ->
+        not Map.has_key?(results_by_identity, changeset_correlation_key(cs, keys))
+      end)
+      |> Enum.map(fn cs ->
+        cs.attributes
+        |> Map.take(keys)
+        |> Keyword.new()
+      end)
+
+    case skipped_filter do
+      [] ->
+        %{}
+
+      skipped_filter ->
+        ash_query =
+          resource
+          |> Ash.Query.do_filter(or: skipped_filter)
+          |> then(fn
+            query when is_nil(identity) or is_nil(identity.where) -> query
+            query -> Ash.Query.do_filter(query, identity.where)
+          end)
+          |> Ash.Query.set_tenant(changeset.tenant)
+          |> filter_by_attribute_tenant(changeset.tenant)
+
+        with {:ok, ecto_query} <- Ash.Query.data_layer_query(ash_query),
+             {:ok, reloaded} <- run_query(ecto_query, resource) do
+          reloaded
+          |> Enum.map(&Ash.Resource.put_metadata(&1, :upsert_skipped, true))
+          |> Enum.reduce(%{}, fn r, acc ->
+            Map.put(acc, Map.take(r, keys), r)
+          end)
+        end
+    end
   end
 
   @impl true

@@ -1158,5 +1158,195 @@ defmodule AshPostgres.BulkCreateTest do
       assert to_string(returned.email) == "alice@example.com"
       assert returned.label == "original"
     end
+
+    test "only conditional bulk upserts widen RETURNING with unselected identity keys" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE bulk_upsert_db_default_items (
+        id uuid PRIMARY KEY,
+        email text NOT NULL,
+        cell_id text NOT NULL DEFAULT 'us-east-1',
+        label text
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX bulk_upsert_db_default_items_unique_email_cell_index
+        ON bulk_upsert_db_default_items (email, cell_id)
+      """)
+
+      parent = self()
+      handler = "upsert-returning-#{System.unique_integer()}"
+
+      :telemetry.attach(
+        handler,
+        [:ash_postgres, :test_repo, :query],
+        fn _, _, %{query: query}, _ ->
+          if String.starts_with?(query, "INSERT") && String.contains?(query, "ON CONFLICT") do
+            send(parent, {:upsert_sql, query})
+          end
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      # Unconditional bulk upsert: RETURNING should not widen beyond selected :id.
+      %Ash.BulkResult{records: [_, _], errors: []} =
+        Ash.bulk_create!(
+          [
+            %{email: "a@example.com", label: "one"},
+            %{email: "b@example.com", label: "two"}
+          ],
+          DbDefaultKeyItem,
+          :upsert,
+          select: [:id],
+          return_records?: true,
+          return_errors?: true
+        )
+
+      assert_receive {:upsert_sql, unconditional_bulk_sql}
+      [_, unconditional_returning] = String.split(unconditional_bulk_sql, " RETURNING ")
+      assert unconditional_returning =~ ~s("id")
+      refute unconditional_returning =~ ~s("email")
+      refute unconditional_returning =~ ~s("cell_id")
+
+      # Single-row conditional upsert: RETURNING still does not need key widening.
+      DbDefaultKeyItem
+      |> Ash.Changeset.for_create(:upsert, %{email: "c@example.com", label: "three"},
+        upsert_condition: expr(label != upsert_conflict(:label))
+      )
+      |> Ash.Changeset.select([:id])
+      |> Ash.create!()
+
+      assert_receive {:upsert_sql, single_conditional_sql}
+      [_, single_returning] = String.split(single_conditional_sql, " RETURNING ")
+      assert single_returning =~ ~s("id")
+      refute single_returning =~ ~s("email")
+      refute single_returning =~ ~s("cell_id")
+
+      # Conditional bulk upsert: RETURNING must include identity attributes for fallback correlation.
+      %Ash.BulkResult{records: [_], errors: []} =
+        Ash.bulk_create!(
+          [%{email: "d@example.com", label: "four"}],
+          DbDefaultKeyItem,
+          :upsert,
+          upsert_condition: expr(label != upsert_conflict(:label)),
+          select: [:id],
+          return_records?: true,
+          return_errors?: true
+        )
+
+      assert_receive {:upsert_sql, conditional_bulk_sql}
+      [_, conditional_returning] = String.split(conditional_bulk_sql, " RETURNING ")
+      assert conditional_returning =~ ~s("id")
+      assert conditional_returning =~ ~s("email")
+      assert conditional_returning =~ ~s("cell_id")
+    end
+
+    test "conditional bulk upsert with zero skipped rows correlates in one pass without reloading" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE bulk_upsert_db_default_items (
+        id uuid PRIMARY KEY,
+        email text NOT NULL,
+        cell_id text NOT NULL DEFAULT 'us-east-1',
+        label text
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX bulk_upsert_db_default_items_unique_email_cell_index
+        ON bulk_upsert_db_default_items (email, cell_id)
+      """)
+
+      parent = self()
+      handler = "zero-skip-select-#{System.unique_integer()}"
+
+      :telemetry.attach(
+        handler,
+        [:ash_postgres, :test_repo, :query],
+        fn _, _, %{query: query}, _ ->
+          if String.starts_with?(query, "SELECT") &&
+               String.contains?(query, "bulk_upsert_db_default_items") do
+            send(parent, {:reload_select, query})
+          end
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      %Ash.BulkResult{records: records, errors: []} =
+        Ash.bulk_create!(
+          [
+            %{email: "a@example.com", label: "first"},
+            %{email: "b@example.com", label: "second"}
+          ],
+          DbDefaultKeyItem,
+          :upsert,
+          upsert_condition: expr(label != upsert_conflict(:label)),
+          return_records?: true,
+          return_skipped_upsert?: true,
+          return_errors?: true,
+          sorted?: true
+        )
+
+      assert Enum.map(records, &{&1.email, &1.cell_id, &1.label}) == [
+               {"a@example.com", "us-east-1", "first"},
+               {"b@example.com", "us-east-1", "second"}
+             ]
+
+      refute_received {:reload_select, _}
+    end
+
+    test "unconditional bulk upsert returns an error when a BEFORE trigger suppresses a row" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE bulk_upsert_db_default_items (
+        id uuid PRIMARY KEY,
+        email text NOT NULL,
+        cell_id text NOT NULL DEFAULT 'us-east-1',
+        label text
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX bulk_upsert_db_default_items_unique_email_cell_index
+        ON bulk_upsert_db_default_items (email, cell_id)
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE FUNCTION suppress_drop_email() RETURNS trigger AS $$
+      BEGIN
+        IF NEW.email = 'drop@example.com' THEN
+          RETURN NULL;
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE TRIGGER suppress_drop_email_trigger
+      BEFORE INSERT ON bulk_upsert_db_default_items
+      FOR EACH ROW EXECUTE FUNCTION suppress_drop_email();
+      """)
+
+      result =
+        Ash.bulk_create(
+          [
+            %{email: "drop@example.com", label: "dropped"},
+            %{email: "keep@example.com", label: "kept"}
+          ],
+          DbDefaultKeyItem,
+          :upsert,
+          return_records?: true,
+          return_errors?: true
+        )
+
+      assert result.status == :error
+
+      assert Enum.any?(result.errors, fn err ->
+               Exception.message(err) =~ "different number of rows than input changesets"
+             end)
+    end
   end
 end
