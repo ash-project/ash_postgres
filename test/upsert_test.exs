@@ -628,4 +628,220 @@ defmodule AshPostgres.Test.UpsertTest do
     assert updated.id == id
     assert updated.title == "updated"
   end
+
+  describe "single-row skipped upsert reload key handling" do
+    defmodule SingleUpsertDomain do
+      use Ash.Domain
+
+      resources do
+        allow_unregistered?(true)
+      end
+    end
+
+    defmodule BoolKeyRecord do
+      use Ash.Resource,
+        domain: SingleUpsertDomain,
+        data_layer: AshPostgres.DataLayer
+
+      postgres do
+        table("single_upsert_bool_key_records")
+        repo(AshPostgres.TestRepo)
+      end
+
+      attributes do
+        uuid_primary_key(:id)
+        attribute(:code, :string, allow_nil?: false, public?: true)
+        attribute(:active, :boolean, allow_nil?: false, default: false, public?: true)
+        attribute(:label, :string, public?: true)
+      end
+
+      identities do
+        identity(:unique_code_active, [:code, :active])
+      end
+
+      actions do
+        defaults([:read])
+
+        create :upsert do
+          accept([:code, :active, :label])
+          upsert?(true)
+          upsert_identity(:unique_code_active)
+          upsert_fields([:label])
+        end
+      end
+    end
+
+    defmodule PureCalcSingleRecord do
+      use Ash.Resource,
+        domain: SingleUpsertDomain,
+        data_layer: AshPostgres.DataLayer
+
+      postgres do
+        table("single_upsert_pure_calc_records")
+        repo(AshPostgres.TestRepo)
+        calculations_to_sql(lower_email: "lower(email)")
+      end
+
+      attributes do
+        uuid_primary_key(:id)
+        attribute(:email, :string, allow_nil?: false, public?: true)
+        attribute(:label, :string, public?: true)
+      end
+
+      calculations do
+        calculate(:lower_email, :string, expr(string_downcase(email)))
+      end
+
+      identities do
+        identity(:unique_lower_email, [:lower_email])
+      end
+
+      actions do
+        defaults([:read])
+
+        create :upsert do
+          accept([:email, :label])
+          upsert?(true)
+          upsert_identity(:unique_lower_email)
+          upsert_fields([:label])
+        end
+      end
+    end
+
+    defmodule DefaultCellSingleRecord do
+      use Ash.Resource,
+        domain: SingleUpsertDomain,
+        data_layer: AshPostgres.DataLayer
+
+      postgres do
+        table("single_upsert_default_cell_records")
+        repo(AshPostgres.TestRepo)
+      end
+
+      attributes do
+        uuid_primary_key(:id)
+        attribute(:email, :string, allow_nil?: false, public?: true)
+        attribute(:cell_id, :string, allow_nil?: false, generated?: true, public?: true)
+        attribute(:label, :string, public?: true)
+      end
+
+      identities do
+        identity(:unique_email_cell, [:email, :cell_id])
+      end
+
+      actions do
+        defaults([:read])
+
+        create :upsert do
+          accept([:email, :label])
+          upsert?(true)
+          upsert_identity(:unique_email_cell)
+          upsert_fields([:label])
+        end
+      end
+    end
+
+    test "reloads a skipped upsert when a boolean identity key is false" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE single_upsert_bool_key_records (
+        id uuid PRIMARY KEY,
+        code text NOT NULL,
+        active boolean NOT NULL,
+        label text
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX single_upsert_bool_key_records_unique_code_active_index
+        ON single_upsert_bool_key_records (code, active)
+      """)
+
+      original =
+        BoolKeyRecord
+        |> Ash.Changeset.for_create(:upsert, %{code: "k1", label: "keep"})
+        |> Ash.create!()
+
+      assert original.active == false
+
+      skipped =
+        BoolKeyRecord
+        |> Ash.Changeset.for_create(:upsert, %{code: "k1", label: "keep"},
+          upsert_condition: Ash.Expr.expr(false),
+          return_skipped_upsert?: true
+        )
+        |> Ash.create!()
+
+      assert skipped.id == original.id
+      assert Ash.Resource.get_metadata(skipped, :upsert_skipped) == true
+    end
+
+    test "reloads a skipped upsert on a pure Ash calculation identity" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE single_upsert_pure_calc_records (
+        id uuid PRIMARY KEY,
+        email text NOT NULL,
+        label text
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX single_upsert_pure_calc_records_unique_lower_email_index
+        ON single_upsert_pure_calc_records (lower(email))
+      """)
+
+      original =
+        PureCalcSingleRecord
+        |> Ash.Changeset.for_create(:upsert, %{email: "Alice@Example.com", label: "keep"})
+        |> Ash.create!()
+
+      skipped =
+        PureCalcSingleRecord
+        |> Ash.Changeset.for_create(:upsert, %{email: "alice@example.com", label: "skip"},
+          upsert_condition: Ash.Expr.expr(false),
+          return_skipped_upsert?: true
+        )
+        |> Ash.create!()
+
+      assert skipped.id == original.id
+      assert Ash.Resource.get_metadata(skipped, :upsert_skipped) == true
+    end
+
+    test "preserves StaleRecord when return_skipped_upsert? is false and errors explicitly when true on omitted DB-defaulted keys" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE single_upsert_default_cell_records (
+        id uuid PRIMARY KEY,
+        email text NOT NULL,
+        cell_id text NOT NULL DEFAULT 'us-east-1',
+        label text
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX single_upsert_default_cell_records_unique_email_cell_index
+        ON single_upsert_default_cell_records (email, cell_id)
+      """)
+
+      DefaultCellSingleRecord
+      |> Ash.Changeset.for_create(:upsert, %{email: "a@example.com", label: "keep"})
+      |> Ash.create!()
+
+      assert {:error, %Ash.Error.Invalid{errors: [%Ash.Error.Changes.StaleRecord{}]}} =
+               DefaultCellSingleRecord
+               |> Ash.Changeset.for_create(:upsert, %{email: "a@example.com", label: "skip"},
+                 upsert_condition: Ash.Expr.expr(false)
+               )
+               |> Ash.create()
+
+      assert {:error, %Ash.Error.Invalid{errors: [%Ash.Error.Changes.InvalidChanges{} = err]}} =
+               DefaultCellSingleRecord
+               |> Ash.Changeset.for_create(:upsert, %{email: "a@example.com", label: "skip"},
+                 upsert_condition: Ash.Expr.expr(false),
+                 return_skipped_upsert?: true
+               )
+               |> Ash.create()
+
+      assert Exception.message(err) =~
+               "conflict key :cell_id is omitted and populated by the database"
+    end
+  end
 end
