@@ -1333,6 +1333,64 @@ defmodule AshPostgres.TemporalTest do
       assert [["fresh", 2, ~U[2026-03-01 00:00:00.000000Z]]] = seats_timeline(5)
     end
 
+    test "bulk: tags :upsert_action metadata (:update vs :insert) and correlates CiString upsert keys" do
+      TemporalTestRepo.query!(
+        "INSERT INTO tier (id, name, valid_at) VALUES (20, 'open', tstzrange('2026-01-01', NULL, '[)'))"
+      )
+
+      assert %Ash.BulkResult{status: :success, records: records} =
+               Ash.bulk_create!(
+                 [
+                   %{id: 1, tier: "platinum", tier_id: 10, seats: 9},
+                   %{id: 5, tier: "fresh", tier_id: 20, seats: 2}
+                 ],
+                 Subscription,
+                 :create,
+                 upsert?: true,
+                 upsert_fields: [:tier, :tier_id, :seats],
+                 as_of: @mar1,
+                 return_records?: true,
+                 return_errors?: true
+               )
+
+      actions_by_id =
+        Map.new(records, fn record ->
+          {record.id, Ash.Resource.get_metadata(record, :upsert_action)}
+        end)
+
+      assert actions_by_id == %{1 => :update, 5 => :insert}
+
+      TemporalTestRepo.query!(
+        "INSERT INTO member (id, email, valid_at) VALUES (1, 'Alice@Example.com', tstzrange('2026-01-01', NULL, '[)'))"
+      )
+
+      assert %Ash.BulkResult{status: :success, records: member_records} =
+               Ash.bulk_create!(
+                 [
+                   %{id: 10, email: "alice@example.com"},
+                   %{id: 20, email: "bob@example.com"}
+                 ],
+                 Member,
+                 :create,
+                 upsert?: true,
+                 upsert_identity: :unique_email,
+                 upsert_fields: [:id],
+                 as_of: @mar1,
+                 sorted?: true,
+                 return_records?: true,
+                 return_errors?: true
+               )
+
+      assert Enum.map(member_records, & &1.id) == [10, 20]
+
+      member_actions =
+        Map.new(member_records, fn record ->
+          {record.id, Ash.Resource.get_metadata(record, :upsert_action)}
+        end)
+
+      assert member_actions == %{10 => :update, 20 => :insert}
+    end
+
     test "bulk: array values stay whole, without shifting the params after them" do
       TemporalTestRepo.query!(
         "INSERT INTO tier (id, name, valid_at) VALUES (20, 'open', tstzrange('2026-01-01', NULL, '[)'))"

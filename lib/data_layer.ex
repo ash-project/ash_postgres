@@ -2630,28 +2630,53 @@ defmodule AshPostgres.DataLayer do
       repo = AshSql.dynamic_repo(resource, AshPostgres.SqlImplementation, Enum.at(changesets, 0))
       keys = options[:upsert_keys] || Ash.Resource.Info.primary_key(resource)
 
-      try do
-        repo_opts =
-          AshSql.repo_opts(repo, AshPostgres.SqlImplementation, nil, options[:tenant], resource)
-
-        AshPostgres.Temporal.upsert_all(
-          repo,
+      {_insert_cols, set_fields} =
+        AshPostgres.Temporal.upsert_set_fields(
           resource,
           changesets,
           keys,
-          options[:upsert_fields],
-          repo_opts
+          options[:upsert_fields]
         )
-      rescue
-        e ->
-          changeset = Ash.Changeset.new(resource)
 
-          handle_raised_error(
-            e,
-            __STACKTRACE__,
-            {:bulk_create, ecto_changeset(changeset.data, changeset, :create, repo, false), repo},
-            resource
-          )
+      if AshPostgres.DataLayer.Info.manage_tenant_update?(resource) &&
+           Enum.any?(manage_tenant_template_fields(resource), &(&1 in set_fields)) do
+        {:error,
+         Ash.Error.Changes.InvalidChanges.exception(
+           message:
+             "Cannot currently upsert a resource that owns a tenant when updating tenant template attributes"
+         )}
+      else
+        try do
+          repo_opts =
+            AshSql.repo_opts(repo, AshPostgres.SqlImplementation, nil, options[:tenant], resource)
+
+          with {:ok, records} <-
+                 AshPostgres.Temporal.upsert_all(
+                   repo,
+                   resource,
+                   changesets,
+                   keys,
+                   options[:upsert_fields],
+                   repo_opts
+                 ) do
+            if AshPostgres.DataLayer.Info.manage_tenant_create?(resource) do
+              maybe_create_tenants!(resource, records)
+            end
+
+            {:ok, records}
+          end
+        rescue
+          e ->
+            changeset = Ash.Changeset.new(resource)
+
+            handle_raised_error(
+              e,
+              __STACKTRACE__,
+              {:bulk_create, ecto_changeset(changeset.data, changeset, :create, repo, false),
+               repo},
+              resource
+            )
+        end
       end
     else
       do_bulk_create(resource, stream, options)
