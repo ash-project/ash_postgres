@@ -3928,6 +3928,71 @@ defmodule AshPostgres.MigrationGeneratorTest do
              "should create the new single-column belongs_to index when removing multitenancy"
     end
 
+    test "a self-referencing :match_with foreign key ignores partial unique indexes on the same columns",
+         %{snapshot_path: snapshot_path, migration_path: migration_path} do
+      defresource Group, "groups" do
+        postgres do
+          identity_wheres_to_sql(live: "archived_at IS NULL")
+
+          references do
+            reference(:parent, match_with: [org_id: :org_id])
+          end
+
+          custom_indexes do
+            index([:org_id, :id], unique: true)
+
+            index([:org_id, :id],
+              unique: true,
+              name: "groups_live_index",
+              where: "archived_at IS NULL"
+            )
+          end
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:org_id, :uuid, allow_nil?: false, public?: true)
+          attribute(:archived_at, :utc_datetime, public?: true)
+        end
+
+        identities do
+          identity(:live, [:org_id, :id], where: expr(is_nil(archived_at)))
+        end
+
+        relationships do
+          belongs_to(:parent, __MODULE__, public?: true)
+        end
+      end
+
+      defdomain([Group])
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migration_path,
+        quiet: true,
+        format: false,
+        auto_name: true
+      )
+
+      assert [file] =
+               Path.wildcard("#{migration_path}/**/*_migrate_resources*.exs")
+               |> Enum.reject(&String.contains?(&1, "extensions"))
+
+      contents = File.read!(file)
+
+      assert {index_pos, _} =
+               :binary.match(contents, "create index(:groups, [:org_id, :id], unique: true)")
+
+      assert {reference_pos, _} =
+               :binary.match(
+                 contents,
+                 "references(:groups, column: :id, with: [org_id: :org_id]"
+               )
+
+      assert index_pos < reference_pos
+      assert contents =~ ~S{name: "groups_live_index"}
+    end
+
     test "references merge :match_with and multitenancy attribute", %{
       snapshot_path: snapshot_path,
       migration_path: migration_path
@@ -4796,6 +4861,281 @@ defmodule AshPostgres.MigrationGeneratorTest do
 
       assert File.read!(file) =~
                ~S{references(:users, column: :id, with: [org_id: :org_id], match: :full, name: "user_things_user_id_fkey", type: :uuid, prefix: "public")}
+    end
+
+    test "match_tenant? foreign key follows both tenant columns and the destination unique index",
+         %{
+           snapshot_path: snapshot_path,
+           migration_path: migration_path
+         } do
+      defresource Org, "orgs" do
+        attributes do
+          uuid_primary_key(:id, writable?: true)
+        end
+      end
+
+      defresource Group, "groups" do
+        postgres do
+          custom_indexes do
+            index([:id], unique: true)
+          end
+        end
+
+        multitenancy do
+          strategy(:attribute)
+          attribute(:org_id)
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+        end
+
+        relationships do
+          belongs_to(:org, Org, allow_nil?: false)
+        end
+      end
+
+      defresource Membership, "group_memberships" do
+        postgres do
+          references do
+            reference(:group, match_tenant?: true)
+          end
+        end
+
+        multitenancy do
+          strategy(:attribute)
+          attribute(:member_org_id)
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+        end
+
+        relationships do
+          belongs_to(:org, Org, source_attribute: :member_org_id, allow_nil?: false)
+          belongs_to(:group, Group, allow_nil?: false)
+        end
+      end
+
+      defdomain([Org, Group, Membership])
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migration_path,
+        quiet: true,
+        format: false,
+        auto_name: true
+      )
+
+      assert [file] =
+               Path.wildcard("#{migration_path}/**/*_migrate_resources*.exs")
+               |> Enum.reject(&String.contains?(&1, "extensions"))
+
+      contents = File.read!(file)
+
+      assert {source_tenant_pos, _} = :binary.match(contents, "add :member_org_id,")
+      assert {destination_tenant_pos, _} = :binary.match(contents, "add :org_id,")
+
+      assert {index_pos, _} =
+               :binary.match(contents, ~S{create index(:groups, [:org_id, :id], unique: true)})
+
+      assert {reference_pos, _} =
+               :binary.match(
+                 contents,
+                 ~S{references(:groups, column: :id, with: [member_org_id: :org_id], match: :full, name: "group_memberships_group_id_fkey", type: :uuid, prefix: "public")}
+               )
+
+      assert source_tenant_pos < reference_pos
+      assert destination_tenant_pos < index_pos
+      assert index_pos < reference_pos
+    end
+
+    test "a foreign key to a non-primary-key attribute follows the tenant-scoped identity it references",
+         %{snapshot_path: snapshot_path, migration_path: migration_path} do
+      defresource Group, "groups" do
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:org_id, :uuid, allow_nil?: false, public?: true)
+          attribute(:code, :string, allow_nil?: false, public?: true)
+        end
+
+        identities do
+          identity(:code, [:code])
+        end
+
+        multitenancy do
+          strategy(:attribute)
+          attribute(:org_id)
+        end
+      end
+
+      defresource Membership, "group_memberships" do
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:org_id, :uuid, allow_nil?: false, public?: true)
+        end
+
+        multitenancy do
+          strategy(:attribute)
+          attribute(:org_id)
+        end
+
+        relationships do
+          belongs_to(:group, Group,
+            destination_attribute: :code,
+            attribute_type: :string,
+            public?: true
+          )
+        end
+      end
+
+      defdomain([Group, Membership])
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migration_path,
+        quiet: true,
+        format: false,
+        auto_name: true
+      )
+
+      assert [file] =
+               Path.wildcard("#{migration_path}/**/*_migrate_resources*.exs")
+               |> Enum.reject(&String.contains?(&1, "extensions"))
+
+      contents = File.read!(file)
+
+      assert {index_pos, _} =
+               :binary.match(contents, "create unique_index(:groups, [:org_id, :code]")
+
+      assert {reference_pos, _} =
+               :binary.match(
+                 contents,
+                 "references(:groups, column: :code, with: [org_id: :org_id], match: :full"
+               )
+
+      assert index_pos < reference_pos
+    end
+
+    test "a self-referencing match_tenant? foreign key ignores partial unique indexes on the same columns",
+         %{snapshot_path: snapshot_path, migration_path: migration_path} do
+      defresource Group, "groups" do
+        postgres do
+          references do
+            reference(:parent, match_tenant?: true)
+          end
+
+          custom_indexes do
+            index([:id], unique: true)
+            index([:id], unique: true, name: "live_groups", where: "archived_at IS NULL")
+          end
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:org_id, :uuid, allow_nil?: false, public?: true)
+          attribute(:archived_at, :utc_datetime, public?: true)
+        end
+
+        multitenancy do
+          strategy(:attribute)
+          attribute(:org_id)
+        end
+
+        relationships do
+          belongs_to(:parent, __MODULE__, public?: true)
+        end
+      end
+
+      defdomain([Group])
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migration_path,
+        quiet: true,
+        format: false,
+        auto_name: true
+      )
+
+      assert [file] =
+               Path.wildcard("#{migration_path}/**/*_migrate_resources*.exs")
+               |> Enum.reject(&String.contains?(&1, "extensions"))
+
+      contents = File.read!(file)
+
+      assert {index_pos, _} =
+               :binary.match(contents, "create index(:groups, [:org_id, :id], unique: true)")
+
+      assert {reference_pos, _} =
+               :binary.match(
+                 contents,
+                 "references(:groups, column: :id, with: [org_id: :org_id]"
+               )
+
+      assert index_pos < reference_pos
+      assert contents =~ ~S{name: "live_groups"}
+    end
+
+    test "match_tenant? does not repeat a tenant column already given in :match_with",
+         %{snapshot_path: snapshot_path, migration_path: migration_path} do
+      defresource Group, "groups" do
+        postgres do
+          custom_indexes do
+            index([:id], unique: true)
+          end
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:org_id, :uuid, allow_nil?: false, public?: true)
+        end
+
+        multitenancy do
+          strategy(:attribute)
+          attribute(:org_id)
+        end
+      end
+
+      defresource Membership, "group_memberships" do
+        postgres do
+          references do
+            reference(:group, match_tenant?: true, match_with: [org_id: :org_id])
+          end
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:org_id, :uuid, allow_nil?: false, public?: true)
+        end
+
+        multitenancy do
+          strategy(:attribute)
+          attribute(:org_id)
+        end
+
+        relationships do
+          belongs_to(:group, Group, allow_nil?: false, public?: true)
+        end
+      end
+
+      defdomain([Group, Membership])
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migration_path,
+        quiet: true,
+        format: false,
+        auto_name: true
+      )
+
+      assert [file] =
+               Path.wildcard("#{migration_path}/**/*_migrate_resources*.exs")
+               |> Enum.reject(&String.contains?(&1, "extensions"))
+
+      contents = File.read!(file)
+
+      assert contents =~
+               "references(:groups, column: :id, with: [org_id: :org_id], match: :full"
     end
 
     test "match_tenant? infers match: :simple on nullable references", %{
