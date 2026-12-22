@@ -3928,6 +3928,71 @@ defmodule AshPostgres.MigrationGeneratorTest do
              "should create the new single-column belongs_to index when removing multitenancy"
     end
 
+    test "a self-referencing :match_with foreign key ignores partial unique indexes on the same columns",
+         %{snapshot_path: snapshot_path, migration_path: migration_path} do
+      defresource Group, "groups" do
+        postgres do
+          identity_wheres_to_sql(live: "archived_at IS NULL")
+
+          references do
+            reference(:parent, match_with: [org_id: :org_id])
+          end
+
+          custom_indexes do
+            index([:org_id, :id], unique: true)
+
+            index([:org_id, :id],
+              unique: true,
+              name: "groups_live_index",
+              where: "archived_at IS NULL"
+            )
+          end
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:org_id, :uuid, allow_nil?: false, public?: true)
+          attribute(:archived_at, :utc_datetime, public?: true)
+        end
+
+        identities do
+          identity(:live, [:org_id, :id], where: expr(is_nil(archived_at)))
+        end
+
+        relationships do
+          belongs_to(:parent, __MODULE__, public?: true)
+        end
+      end
+
+      defdomain([Group])
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migration_path,
+        quiet: true,
+        format: false,
+        auto_name: true
+      )
+
+      assert [file] =
+               Path.wildcard("#{migration_path}/**/*_migrate_resources*.exs")
+               |> Enum.reject(&String.contains?(&1, "extensions"))
+
+      contents = File.read!(file)
+
+      assert {index_pos, _} =
+               :binary.match(contents, "create index(:groups, [:org_id, :id], unique: true)")
+
+      assert {reference_pos, _} =
+               :binary.match(
+                 contents,
+                 "references(:groups, column: :id, with: [org_id: :org_id]"
+               )
+
+      assert index_pos < reference_pos
+      assert contents =~ ~S{name: "groups_live_index"}
+    end
+
     test "references merge :match_with and multitenancy attribute", %{
       snapshot_path: snapshot_path,
       migration_path: migration_path

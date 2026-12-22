@@ -316,6 +316,25 @@ defmodule AshPostgres.MigrationGenerator.OperationDepsTest do
              )
     end
 
+    test "a partial unique index does not provide unique_index_created" do
+      for partial <- [
+            %Operation.AddCustomIndex{
+              table: "groups",
+              index: %{fields: [:org_id, :id], unique: true, where: "archived_at IS NULL"}
+            },
+            %Operation.AddUniqueIndex{
+              table: "groups",
+              identity: %{keys: [:org_id, :id], where: "archived_at IS NULL"}
+            },
+            %Operation.AddUniqueIndex{
+              table: "groups",
+              identity: %{keys: [:org_id, :id], base_filter: "archived_at IS NULL"}
+            }
+          ] do
+        refute Enum.any?(OperationDeps.provides(partial), &match?({:unique_index_created, _}, &1))
+      end
+    end
+
     test "reference.schema (\"public\" string) and a table's own nil schema normalize to the same fact key" do
       # attribute.references.schema is loaded from the snapshot as an explicit
       # "public" string, while a resource's own `schema` option defaults to

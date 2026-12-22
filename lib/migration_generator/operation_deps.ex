@@ -154,6 +154,8 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
 
   - `:unique_index_created` — a unique index covering *exactly* this column
     set exists (`AddUniqueIndex` for identities, unique `AddCustomIndex`).
+    Indexes with a `where` don't provide it, as Postgres can't use a partial
+    unique index as a foreign key target.
     The set is the columns the rendered index actually covers — including
     the tenant attribute that attribute-strategy multitenancy prefixes at
     render time. A foreign key requires this fact for exactly its referenced
@@ -238,8 +240,12 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
             Map.get(op, :multitenancy)
           )
 
-        structure_ready_facts(table, schema) ++
-          [{:unique_index_created, key(table, schema, columns)}]
+        if partial_identity?(identity) do
+          structure_ready_facts(table, schema)
+        else
+          structure_ready_facts(table, schema) ++
+            [{:unique_index_created, key(table, schema, columns)}]
+        end
 
       %Operation.RemoveUniqueIndex{table: table, schema: schema, identity: identity} ->
         keys = List.wrap(identity.keys)
@@ -249,7 +255,7 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
 
       %Operation.AddCustomIndex{table: table, schema: schema, index: index} = op ->
         unique_facts =
-          if index.unique do
+          if index.unique && is_nil(Map.get(index, :where)) do
             columns =
               unique_index_column_set(
                 Enum.map(index.fields, &AshPostgres.CustomIndex.column_name/1),
@@ -474,7 +480,7 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
         # self-referencing attribute whose own FK targets *this* index (e.g.
         # a self-referential `belongs_to`), creating a genuine two-way
         # dependency cycle between that attribute and this index.
-        if Map.get(identity, :where) || Map.get(identity, :base_filter) do
+        if partial_identity?(identity) do
           [{:table_columns_settled, key(table, schema)} | base]
         else
           base
@@ -642,6 +648,10 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
   end
 
   defp reference_requirements(_, _, _), do: []
+
+  defp partial_identity?(identity) do
+    Map.get(identity, :where) || Map.get(identity, :base_filter)
+  end
 
   # The columns the rendered unique index actually covers: attribute-strategy
   # multitenancy prefixes the tenant attribute at render time (see
