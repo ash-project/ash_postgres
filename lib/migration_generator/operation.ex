@@ -83,9 +83,26 @@ defmodule AshPostgres.MigrationGenerator.Operation do
 
     def reference_type(%{type: type}, _), do: type
 
-    def with_match(reference, source_attribute \\ nil)
+    def with_match(reference, source_attribute \\ nil) do
+      case tenant_match_pair(reference, source_attribute) do
+        nil ->
+          explicit_with_match(reference)
 
-    def with_match(
+        {source, destination} ->
+          with_targets =
+            (reference.match_with || %{})
+            |> Enum.reject(fn {key, _} -> key == source end)
+            |> Enum.concat([{source, destination}])
+            |> with_targets()
+
+          # Defaults to `match: :full`; the verifier only allows other match types
+          # on primary key references.
+          join([with_targets, match_type(reference.match_type || :full)])
+      end
+    end
+
+    @doc "The tenant column pair implicitly added to a foreign key, if any."
+    def tenant_match_pair(
           %{
             destination_attribute: reference_attribute,
             multitenancy: %{strategy: :attribute, attribute: destination_attribute}
@@ -96,22 +113,11 @@ defmodule AshPostgres.MigrationGenerator.Operation do
       # Non-primary-key destinations always include the tenant column.
       # Primary-key destinations only do so when match_tenant?: true (opt-in).
       if !Map.get(reference, :primary_key?, false) or Map.get(reference, :match_tenant?) do
-        with_targets =
-          [{as_atom(source_attribute), as_atom(destination_attribute)}]
-          |> Enum.into(reference.match_with || %{})
-          |> with_targets()
-
-        # Defaults to `match: :full`; the verifier only allows other match types
-        # on primary key references.
-        join([with_targets, match_type(reference.match_type || :full)])
-      else
-        explicit_with_match(reference)
+        {source_attribute, destination_attribute}
       end
     end
 
-    def with_match(reference, _) do
-      explicit_with_match(reference)
-    end
+    def tenant_match_pair(_, _), do: nil
 
     defp explicit_with_match(reference) do
       with_targets = with_targets(reference.match_with)
@@ -124,10 +130,12 @@ defmodule AshPostgres.MigrationGenerator.Operation do
       end
     end
 
-    def with_targets(targets) when is_map(targets) do
+    def with_targets(targets) when is_map(targets) or is_list(targets) do
       targets_string =
         targets
-        |> Enum.map_join(", ", fn {source, destination} -> "#{source}: :#{destination}" end)
+        |> Enum.map_join(", ", fn {source, destination} ->
+          "#{as_atom(source)}: :#{as_atom(destination)}"
+        end)
 
       "with: [#{targets_string}]"
     end

@@ -207,6 +207,35 @@ defmodule AshPostgres.MigrationGenerator.OperationDepsTest do
       refute {:column_ready, {"public", "junctions", :a_id}} in requires
     end
 
+    test "a match_tenant? FK requires both tenant columns and the tenant-scoped unique index" do
+      fk = %Operation.AddAttribute{
+        table: "memberships",
+        multitenancy: %{strategy: :attribute, attribute: :member_org_id},
+        attribute: %{
+          source: :group_id,
+          references: %{
+            table: "groups",
+            destination_attribute: :id,
+            primary_key?: true,
+            match_tenant?: true,
+            multitenancy: %{strategy: :attribute, attribute: :org_id}
+          }
+        }
+      }
+
+      requires = OperationDeps.requires(fk)
+
+      assert {:column_ready, {"public", "memberships", :member_org_id}} in requires
+      assert {:column_ready, {"public", "groups", :org_id}} in requires
+      assert {:unique_index_created, {"public", "groups", [:id, :org_id]}} in requires
+
+      opted_out = put_in(fk.attribute.references.match_tenant?, false)
+
+      assert {:unique_index_created, {"public", "groups", [:id]}} in OperationDeps.requires(
+               opted_out
+             )
+    end
+
     test "a down-direction DropForeignKey waits for all of its table's column operations (issue #805)" do
       # DropForeignKey{direction: :down} renders nothing in `up`; it exists so
       # `down` drops the constraint its paired Add/AlterAttribute created.

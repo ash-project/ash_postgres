@@ -36,7 +36,7 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
 
   Requiring a fact that nothing in the current batch provides is vacuously
   satisfied — it adds no dependency edge at all, rather than blocking or
-  raising. This is intentional: e.g. `reference_requirements/1` requires a
+  raising. This is intentional: e.g. `reference_requirements/4` requires a
   referenced table/column to be `:column_ready`, but if that table already
   exists from an earlier migration (so nothing in *this* batch provides the
   fact), the requirement is trivially met and doesn't hold anything up.
@@ -353,9 +353,9 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
   @doc "Facts that must already be provided (by some other operation) before `op` can run."
   def requires(op) do
     case op do
-      %Operation.AddAttribute{table: table, schema: schema, attribute: attribute} ->
+      %Operation.AddAttribute{table: table, schema: schema, attribute: attribute} = op ->
         [{:table_ready, key(table, schema)}] ++
-          reference_requirements(attribute, table, schema)
+          reference_requirements(attribute, table, schema, op.multitenancy)
 
       # `ALTER CONSTRAINT ... DEFERRABLE` runs against a foreign key an `AddAttribute`
       # in this batch creates (it provides `table_columns_settled`); without this it
@@ -403,7 +403,8 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
           {:column_ready, key(table, schema, old_attribute.source)},
           {:column_ready, key(table, schema, new_attribute.source)}
         ] ++
-          serial_sequence_requirements ++ reference_requirements(new_attribute, table, schema)
+          serial_sequence_requirements ++
+          reference_requirements(new_attribute, table, schema, op.multitenancy)
 
       %Operation.SerialSequenceTransition{
         table: table,
@@ -596,10 +597,18 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
   defp reference_requirements(
          %{references: %{table: table, destination_attribute: column} = reference} = attribute,
          own_table,
-         own_schema
+         own_schema,
+         multitenancy
        ) do
     schema = Map.get(reference, :schema)
-    match_with = Map.get(reference, :match_with) || %{}
+    match_with = Map.new(Map.get(reference, :match_with) || %{})
+
+    # The renderer may implicitly add the tenant columns to the foreign key.
+    match_with =
+      case Operation.Helper.tenant_match_pair(reference, source_tenant_attribute(multitenancy)) do
+        nil -> match_with
+        {source, destination} -> Map.put(match_with, source, destination)
+      end
 
     # A composite foreign key (`with:` via match_with) references the
     # destination column plus the match_with destination columns. Postgres
@@ -647,7 +656,10 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
       Enum.map(source_columns, &{:column_ready, key(own_table, own_schema, &1)})
   end
 
-  defp reference_requirements(_, _, _), do: []
+  defp reference_requirements(_, _, _, _), do: []
+
+  defp source_tenant_attribute(%{strategy: :attribute, attribute: attribute}), do: attribute
+  defp source_tenant_attribute(_), do: nil
 
   defp partial_identity?(identity) do
     Map.get(identity, :where) || Map.get(identity, :base_filter)
