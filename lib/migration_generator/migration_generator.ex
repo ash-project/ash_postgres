@@ -9,6 +9,8 @@ defmodule AshPostgres.MigrationGenerator do
 
   alias AshPostgres.MigrationGenerator.{Operation, OperationCycleError, OperationDeps, Phase}
 
+  @utc_now_default ~S[fragment("(now() AT TIME ZONE 'utc')")]
+
   defstruct snapshot_path: nil,
             migration_path: nil,
             name: nil,
@@ -1286,8 +1288,12 @@ defmodule AshPostgres.MigrationGenerator do
   defp merge_defaults(defaults) do
     defaults
     |> Enum.uniq()
+    |> Enum.sort()
     |> case do
       [default] -> default
+      # The same default, set in `migration_defaults` by only some of the resources.
+      # Atoms sort before strings, so this matches whichever resource comes first.
+      [:utc_now, @utc_now_default] -> @utc_now_default
       _ -> "nil"
     end
   end
@@ -2045,7 +2051,15 @@ defmodule AshPostgres.MigrationGenerator do
 
     snapshots
     |> Enum.map(fn {snapshot, existing_snapshot} ->
-      {snapshot, do_fetch_operations(snapshot, existing_snapshot, opts, [], schema_moves)}
+      operations = do_fetch_operations(snapshot, existing_snapshot, opts, [], schema_moves)
+
+      renames =
+        for %Operation.RenameAttribute{new_attribute: new, old_attribute: old} <- operations,
+            do: {new, old}
+
+      attributes = put_defaults(snapshot.attributes, existing_snapshot, renames)
+
+      {%{snapshot | attributes: attributes}, operations}
     end)
     |> Enum.reject(fn {_, ops} ->
       Enum.empty?(ops)
@@ -2666,6 +2680,34 @@ defmodule AshPostgres.MigrationGenerator do
     end
   end
 
+  # `now() AT TIME ZONE 'utc'` has no time zone, so a timestamptz column reads it in the
+  # session's TimeZone and stores the wrong time. Those default to `now()`, unless they already
+  # have the old default, so that upgrading or renaming doesn't change it.
+  defp put_defaults(attributes, old_snapshot, renames) do
+    renamed = Enum.map(renames, fn {new, old} -> %{old | source: new.source} end)
+    old_attributes = if old_snapshot, do: renamed ++ old_snapshot.attributes, else: []
+
+    Enum.map(attributes, fn
+      %{default: :utc_now} = attribute ->
+        old_attribute = Enum.find(old_attributes, &(&1.source == attribute.source))
+        %{attribute | default: utc_now_default(attribute.type, old_attribute)}
+
+      attribute ->
+        attribute
+    end)
+  end
+
+  defp utc_now_default(type, %{type: type, default: @utc_now_default}), do: @utc_now_default
+
+  defp utc_now_default(type, _old_attribute) when is_atom(type) do
+    type
+    |> to_string()
+    |> String.starts_with?("timestamptz")
+    |> if(do: ~S[fragment("now()")], else: @utc_now_default)
+  end
+
+  defp utc_now_default(_type, _old_attribute), do: @utc_now_default
+
   defp attribute_operations(snapshot, old_snapshot, opts, schema_moves) do
     attributes_to_add =
       Enum.reject(snapshot.attributes, fn attribute ->
@@ -2680,8 +2722,11 @@ defmodule AshPostgres.MigrationGenerator do
     {attributes_to_add, attributes_to_remove, attributes_to_rename} =
       resolve_renames(snapshot.table, attributes_to_add, attributes_to_remove, opts)
 
+    attributes = put_defaults(snapshot.attributes, old_snapshot, attributes_to_rename)
+    attributes_to_add = put_defaults(attributes_to_add, old_snapshot, attributes_to_rename)
+
     attributes_to_alter =
-      snapshot.attributes
+      attributes
       |> Enum.map(fn attribute ->
         {attribute,
          Enum.find(
@@ -3814,11 +3859,12 @@ defmodule AshPostgres.MigrationGenerator do
               |> Map.put(:references, %{
                 destination_attribute: source_attribute.source,
                 destination_attribute_default:
-                  default(
-                    source_attribute,
+                  source_attribute
+                  |> default(
                     relationship.destination,
                     AshPostgres.DataLayer.Info.repo(relationship.destination, :mutate)
-                  ),
+                  )
+                  |> then(&if(&1 == :utc_now, do: @utc_now_default, else: &1)),
                 deferrable: false,
                 index?: false,
                 destination_attribute_generated: source_attribute.generated?,
@@ -4349,8 +4395,9 @@ defmodule AshPostgres.MigrationGenerator do
         default == (&DateTime.utc_now/0) && type == AshPostgres.Timestamptz ->
           ~S[fragment("now()")]
 
+        # `put_defaults/3` picks the fragment, once the existing snapshot is known
         default == (&DateTime.utc_now/0) ->
-          ~S[fragment("(now() AT TIME ZONE 'utc')")]
+          :utc_now
 
         default == (&Date.utc_today/0) ->
           ~S[fragment("CURRENT_DATE")]
