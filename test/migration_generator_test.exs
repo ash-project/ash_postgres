@@ -6428,6 +6428,329 @@ defmodule AshPostgres.MigrationGeneratorTest do
     end
   end
 
+  describe "timestamptz columns that default to DateTime.utc_now/0" do
+    @utc_now_default ~S[fragment("(now() AT TIME ZONE 'utc')")]
+
+    defp generate_migrations(domain, context) do
+      AshPostgres.MigrationGenerator.generate(domain,
+        snapshot_path: context.snapshot_path,
+        migration_path: context.migration_path,
+        quiet: true,
+        format: false,
+        auto_name: true
+      )
+
+      "#{context.migration_path}/**/*_migrate_resources*.exs"
+      |> Path.wildcard()
+      |> Enum.reject(&String.contains?(&1, "extensions"))
+      |> Enum.sort()
+      |> Enum.map(&File.read!/1)
+    end
+
+    # Turns the generated snapshots into those of a version that gave these columns the old default
+    defp restore_old_default_in_snapshots(context) do
+      for path <- Path.wildcard("#{context.snapshot_path}/**/*.json") do
+        contents = File.read!(path)
+
+        File.write!(
+          path,
+          String.replace(contents, ~S[(\"now()], ~S[(\"(now() AT TIME ZONE 'utc')])
+        )
+      end
+    end
+
+    test "new timestamptz columns default to now(), timestamp columns and migration_defaults are kept",
+         context do
+      defresource Post do
+        postgres do
+          table "posts"
+          repo(TimestamptzToggleRepo)
+
+          migration_types(
+            sized_at: {:timestamptz, 3},
+            precise_at: :"timestamptz(3)",
+            timestamp_at: :utc_datetime
+          )
+
+          migration_defaults(configured_at: ~S[fragment("(now() AT TIME ZONE 'utc')")])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:tz_at, AshPostgres.Timestamptz, default: &DateTime.utc_now/0)
+          attribute(:tz_usec_at, AshPostgres.TimestamptzUsec, default: &DateTime.utc_now/0)
+          attribute(:published_at, :utc_datetime, default: &DateTime.utc_now/0)
+          attribute(:sized_at, :utc_datetime, default: &DateTime.utc_now/0)
+          attribute(:precise_at, :utc_datetime, default: &DateTime.utc_now/0)
+          attribute(:configured_at, :utc_datetime, default: &DateTime.utc_now/0)
+          attribute(:timestamp_at, :utc_datetime, default: &DateTime.utc_now/0)
+          create_timestamp(:inserted_at)
+        end
+      end
+
+      defdomain([Post])
+
+      assert [file] = generate_migrations(Domain, context)
+
+      assert file =~ ~S[add :tz_at, :timestamptz, default: fragment("now()")]
+      assert file =~ ~S[add :tz_usec_at, :"timestamptz(6)", default: fragment("now()")]
+      assert file =~ ~S[add :published_at, :timestamptz, default: fragment("now()")]
+      assert file =~ ~S[add :sized_at, :timestamptz, default: fragment("now()"), size: 3]
+      assert file =~ ~S[add :precise_at, :"timestamptz(3)", default: fragment("now()")]
+
+      assert file =~
+               ~S[add :inserted_at, :"timestamptz(6)", null: false, default: fragment("now()")]
+
+      assert file =~ "add :timestamp_at, :utc_datetime, default: #{@utc_now_default}"
+      assert file =~ "add :configured_at, :timestamptz, default: #{@utc_now_default}"
+
+      assert [^file] = generate_migrations(Domain, context)
+    end
+
+    test "resources sharing a table agree when one sets the old default in migration_defaults",
+         context do
+      defresource Post do
+        postgres do
+          table "posts"
+          repo(TimestamptzToggleRepo)
+          migration_types(timestamp_at: :utc_datetime)
+
+          migration_defaults(
+            published_at: ~S[fragment("(now() AT TIME ZONE 'utc')")],
+            timestamp_at: ~S[fragment("(now() AT TIME ZONE 'utc')")]
+          )
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:published_at, :utc_datetime, default: &DateTime.utc_now/0)
+          attribute(:timestamp_at, :utc_datetime, default: &DateTime.utc_now/0)
+        end
+      end
+
+      defresource Post2 do
+        postgres do
+          table "posts"
+          repo(TimestamptzToggleRepo)
+          migration_types(timestamp_at: :utc_datetime)
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:published_at, :utc_datetime, default: &DateTime.utc_now/0)
+          attribute(:timestamp_at, :utc_datetime, default: &DateTime.utc_now/0)
+        end
+      end
+
+      defdomain([Post, Post2])
+
+      assert [file] = generate_migrations(Domain, context)
+
+      assert file =~ "add :published_at, :timestamptz, default: #{@utc_now_default}"
+      assert file =~ "add :timestamp_at, :utc_datetime, default: #{@utc_now_default}"
+
+      # The order of the resources makes no difference
+      defdomain([Post2, Post])
+
+      assert [^file] =
+               generate_migrations(Domain, %{
+                 context
+                 | snapshot_path: context.snapshot_path <> "_reversed",
+                   migration_path: context.migration_path <> "_reversed"
+               })
+    end
+
+    test "without use_timestamptz?, only AshPostgres.TimestamptzUsec columns default to now()",
+         context do
+      defposts do
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:tz_usec_at, AshPostgres.TimestamptzUsec, default: &DateTime.utc_now/0)
+          attribute(:published_at, :utc_datetime, default: &DateTime.utc_now/0)
+          create_timestamp(:inserted_at)
+        end
+      end
+
+      defdomain([Post])
+
+      assert [file] = generate_migrations(Domain, context)
+
+      assert file =~ ~S[add :tz_usec_at, :"timestamptz(6)", default: fragment("now()")]
+      assert file =~ "add :published_at, :utc_datetime, default: #{@utc_now_default}"
+
+      assert file =~
+               "add :inserted_at, :utc_datetime_usec, null: false, default: #{@utc_now_default}"
+    end
+
+    test "columns already in a snapshot keep the old default until migration_defaults changes it",
+         context do
+      defresource Post do
+        postgres do
+          table "posts"
+          repo(TimestamptzToggleRepo)
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:published_at, :utc_datetime, default: &DateTime.utc_now/0)
+          create_timestamp(:inserted_at)
+        end
+      end
+
+      defdomain([Post])
+
+      assert [initial] = generate_migrations(Domain, context)
+      restore_old_default_in_snapshots(context)
+
+      # Upgrading generates nothing
+      assert [^initial] = generate_migrations(Domain, context)
+
+      defresource Post do
+        postgres do
+          table "posts"
+          repo(TimestamptzToggleRepo)
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:published_at, :utc_datetime, default: &DateTime.utc_now/0)
+          attribute(:archived_at, :utc_datetime, default: &DateTime.utc_now/0)
+          create_timestamp(:inserted_at)
+        end
+      end
+
+      # A column added to the same table gets now(), its neighbors are left alone
+      assert [^initial, added] = generate_migrations(Domain, context)
+      assert added =~ ~S[add :archived_at, :timestamptz, default: fragment("now()")]
+      refute added =~ "published_at"
+      refute added =~ "inserted_at"
+      assert [^initial, ^added] = generate_migrations(Domain, context)
+
+      defresource Post do
+        postgres do
+          table "posts"
+          repo(TimestamptzToggleRepo)
+          migration_defaults(published_at: ~S[fragment("now()")])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:published_at, :utc_datetime, default: &DateTime.utc_now/0)
+          attribute(:archived_at, :utc_datetime, default: &DateTime.utc_now/0)
+          create_timestamp(:inserted_at)
+        end
+      end
+
+      assert [^initial, ^added, configured] = generate_migrations(Domain, context)
+      assert configured =~ ~S[modify :published_at, :timestamptz, default: fragment("now()")]
+      refute configured =~ "archived_at"
+      refute configured =~ "inserted_at"
+    end
+
+    test "columns that already default to now() keep it", context do
+      defresource Post do
+        postgres do
+          table "posts"
+          repo(TimestamptzToggleRepo)
+          migration_types(timestamp_at: :utc_datetime)
+          migration_defaults(configured_at: ~S[fragment("now()")])
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:tz_at, AshPostgres.Timestamptz, default: &DateTime.utc_now/0)
+          attribute(:timestamp_at, AshPostgres.Timestamptz, default: &DateTime.utc_now/0)
+          attribute(:configured_at, :utc_datetime, default: &DateTime.utc_now/0)
+        end
+      end
+
+      defdomain([Post])
+
+      assert [initial] = generate_migrations(Domain, context)
+      assert initial =~ ~S[add :tz_at, :timestamptz, default: fragment("now()")]
+      assert initial =~ ~S[add :timestamp_at, :utc_datetime, default: fragment("now()")]
+      assert initial =~ ~S[add :configured_at, :timestamptz, default: fragment("now()")]
+
+      # The same resource without `migration_defaults`
+      defresource Post do
+        postgres do
+          table "posts"
+          repo(TimestamptzToggleRepo)
+          migration_types(timestamp_at: :utc_datetime)
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:tz_at, AshPostgres.Timestamptz, default: &DateTime.utc_now/0)
+          attribute(:timestamp_at, AshPostgres.Timestamptz, default: &DateTime.utc_now/0)
+          attribute(:configured_at, :utc_datetime, default: &DateTime.utc_now/0)
+        end
+      end
+
+      assert [^initial] = generate_migrations(Domain, context)
+    end
+
+    test "renaming a column or table keeps the old default", context do
+      defresource Post do
+        postgres do
+          table "posts"
+          repo(TimestamptzToggleRepo)
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:published_at, :utc_datetime, default: &DateTime.utc_now/0)
+        end
+      end
+
+      defdomain([Post])
+
+      assert [initial] = generate_migrations(Domain, context)
+      restore_old_default_in_snapshots(context)
+
+      defresource Post do
+        postgres do
+          table "posts"
+          repo(TimestamptzToggleRepo)
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:released_at, :utc_datetime, default: &DateTime.utc_now/0)
+        end
+      end
+
+      send(self(), {:mix_shell_input, :yes?, true})
+      assert [^initial, column] = generate_migrations(Domain, context)
+      assert column =~ "rename table(:posts), :published_at, to: :released_at"
+      refute column =~ "default"
+
+      # The snapshots match the database, which still has the old default
+      for path <- Path.wildcard("#{context.snapshot_path}/**/*.json") do
+        refute File.read!(path) =~ ~S[(\"now()]
+      end
+
+      assert [^initial, ^column] = generate_migrations(Domain, context)
+
+      defresource Post do
+        postgres do
+          table "articles"
+          repo(TimestamptzToggleRepo)
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:released_at, :utc_datetime, default: &DateTime.utc_now/0)
+        end
+      end
+
+      send(self(), {:mix_shell_input, :yes?, true})
+      assert [^initial, ^column, table] = generate_migrations(Domain, context)
+      assert table =~ "rename table(:posts), to: table(:articles)"
+      refute table =~ "default"
+    end
+  end
+
   describe "follow up with references" do
     setup %{snapshot_path: snapshot_path, migration_path: migration_path} do
       :ok
