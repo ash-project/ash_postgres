@@ -952,6 +952,13 @@ defmodule AshPostgres.BulkCreateTest do
           upsert_identity(:unique_lower_email)
           upsert_fields([])
         end
+
+        create :upsert do
+          accept([:email, :label])
+          upsert?(true)
+          upsert_identity(:unique_lower_email)
+          upsert_fields([:label])
+        end
       end
     end
 
@@ -983,6 +990,13 @@ defmodule AshPostgres.BulkCreateTest do
           upsert?(true)
           upsert_identity(:unique_email)
           upsert_fields([])
+        end
+
+        create :upsert do
+          accept([:email, :label])
+          upsert?(true)
+          upsert_identity(:unique_email)
+          upsert_fields([:label])
         end
       end
     end
@@ -1347,6 +1361,647 @@ defmodule AshPostgres.BulkCreateTest do
       assert Enum.any?(result.errors, fn err ->
                Exception.message(err) =~ "different number of rows than input changesets"
              end)
+    end
+  end
+
+  describe "conditional bulk upsert correlation" do
+    alias AshPostgres.BulkCreateTest.{
+      BulkUpsertDomain,
+      CalcIdentityItem,
+      CiStringKeyItem,
+      DbDefaultKeyItem,
+      NullableKeyItem
+    }
+
+    defmodule DecimalTimestampKeyItem do
+      use Ash.Resource,
+        domain: BulkUpsertDomain,
+        data_layer: AshPostgres.DataLayer
+
+      postgres do
+        table("bulk_upsert_decimal_ts_items")
+        repo(AshPostgres.TestRepo)
+      end
+
+      attributes do
+        uuid_primary_key(:id)
+        attribute(:amount, :decimal, allow_nil?: false, public?: true)
+        attribute(:recorded_at, :utc_datetime_usec, allow_nil?: false, public?: true)
+        attribute(:version, :integer, allow_nil?: false, public?: true)
+        attribute(:label, :string, public?: true)
+      end
+
+      identities do
+        identity(:unique_amount_at, [:amount, :recorded_at])
+      end
+
+      actions do
+        defaults([:read])
+
+        create :upsert do
+          accept([:amount, :recorded_at, :version, :label])
+          upsert?(true)
+          upsert_identity(:unique_amount_at)
+          upsert_fields([:version, :label])
+        end
+      end
+    end
+
+    defmodule NilsNotDistinctKeyItem do
+      use Ash.Resource,
+        domain: BulkUpsertDomain,
+        data_layer: AshPostgres.DataLayer
+
+      postgres do
+        table("bulk_upsert_nils_not_distinct_items")
+        repo(AshPostgres.TestRepo)
+      end
+
+      attributes do
+        uuid_primary_key(:id)
+        attribute(:code, :string, allow_nil?: false, public?: true)
+        attribute(:scope, :string, allow_nil?: true, public?: true)
+        attribute(:version, :integer, allow_nil?: false, public?: true)
+      end
+
+      identities do
+        identity(:unique_code_scope, [:code, :scope], nils_distinct?: false)
+      end
+
+      actions do
+        defaults([:read])
+
+        create :upsert do
+          accept([:code, :scope, :version])
+          upsert?(true)
+          upsert_identity(:unique_code_scope)
+          upsert_fields([:version])
+        end
+      end
+    end
+
+    defmodule PureCalcIdentityItem do
+      use Ash.Resource,
+        domain: BulkUpsertDomain,
+        data_layer: AshPostgres.DataLayer
+
+      postgres do
+        table("bulk_upsert_pure_calc_items")
+        repo(AshPostgres.TestRepo)
+        calculations_to_sql(lower_email: "lower(email)")
+      end
+
+      attributes do
+        uuid_primary_key(:id)
+        attribute(:email, :string, allow_nil?: false, public?: true)
+        attribute(:version, :integer, allow_nil?: false, public?: true)
+        attribute(:label, :string, public?: true)
+      end
+
+      calculations do
+        calculate(:lower_email, :string, expr(string_downcase(email)))
+      end
+
+      identities do
+        identity(:unique_lower_email, [:lower_email])
+      end
+
+      actions do
+        defaults([:read])
+
+        create :upsert do
+          accept([:email, :version, :label])
+          upsert?(true)
+          upsert_identity(:unique_lower_email)
+          upsert_fields([:version, :label])
+        end
+      end
+    end
+
+    defmodule AtomicKeyItem do
+      use Ash.Resource,
+        domain: BulkUpsertDomain,
+        data_layer: AshPostgres.DataLayer
+
+      postgres do
+        table("bulk_upsert_atomic_key_items")
+        repo(AshPostgres.TestRepo)
+      end
+
+      attributes do
+        uuid_primary_key(:id)
+        attribute(:code, :string, allow_nil?: false, public?: true)
+        attribute(:bucket, :string, allow_nil?: false, public?: true)
+        attribute(:label, :string, public?: true)
+      end
+
+      identities do
+        identity(:unique_code_bucket, [:code, :bucket])
+      end
+
+      actions do
+        defaults([:read])
+
+        create :upsert do
+          accept([:code, :bucket, :label])
+          upsert?(true)
+          upsert_identity(:unique_code_bucket)
+          upsert_fields([:label])
+        end
+
+        create :upsert_atomic_bucket do
+          accept([:code, :label])
+          change(atomic_set(:bucket, expr(fragment("(SELECT 'shared')"))))
+          upsert?(true)
+          upsert_identity(:unique_code_bucket)
+          upsert_fields([:label])
+        end
+      end
+    end
+
+    test "conditional bulk upsert correlates ci_string keys and reloads skipped rows" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE bulk_upsert_cistring_key_items (
+        id uuid PRIMARY KEY,
+        email citext NOT NULL,
+        label text
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX bulk_upsert_cistring_key_items_unique_email_index
+        ON bulk_upsert_cistring_key_items (email)
+      """)
+
+      %Ash.BulkResult{records: [alice, carol], errors: []} =
+        Ash.bulk_create!(
+          [
+            %{email: "alice@example.com", label: "keep"},
+            %{email: "carol@example.com", label: "old"}
+          ],
+          CiStringKeyItem,
+          :upsert,
+          return_records?: true,
+          return_errors?: true,
+          sorted?: true
+        )
+
+      %Ash.BulkResult{records: non_skipped, errors: []} =
+        Ash.bulk_create!(
+          [
+            %{email: "Alice@Example.com", label: "keep"},
+            %{email: "Bob@Example.com", label: "inserted"},
+            %{email: "CAROL@Example.com", label: "updated"}
+          ],
+          CiStringKeyItem,
+          :upsert,
+          upsert_condition: expr(label != upsert_conflict(:label)),
+          return_records?: true,
+          return_errors?: true,
+          sorted?: true
+        )
+
+      assert Enum.map(non_skipped, &{to_string(&1.email), &1.label}) == [
+               {"Bob@Example.com", "inserted"},
+               {"carol@example.com", "updated"}
+             ]
+
+      assert Enum.at(non_skipped, 1).id == carol.id
+
+      %Ash.BulkResult{records: with_skipped, errors: []} =
+        Ash.bulk_create!(
+          [
+            %{email: "ALICE@EXAMPLE.COM", label: "keep"},
+            %{email: "carol@example.com", label: "updated-again"}
+          ],
+          CiStringKeyItem,
+          :upsert,
+          upsert_condition: expr(label != upsert_conflict(:label)),
+          return_records?: true,
+          return_skipped_upsert?: true,
+          return_errors?: true,
+          sorted?: true
+        )
+
+      assert [skipped_alice, updated_carol] = with_skipped
+      assert skipped_alice.id == alice.id
+      assert Ash.Resource.get_metadata(skipped_alice, :upsert_skipped) == true
+      assert updated_carol.id == carol.id
+      assert updated_carol.label == "updated-again"
+      refute Ash.Resource.get_metadata(updated_carol, :upsert_skipped)
+    end
+
+    test "conditional bulk upsert correlates Decimal scale and DateTime precision differences" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE bulk_upsert_decimal_ts_items (
+        id uuid PRIMARY KEY,
+        amount numeric NOT NULL,
+        recorded_at timestamptz NOT NULL,
+        version integer NOT NULL,
+        label text
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX bulk_upsert_decimal_ts_items_unique_amount_at_index
+        ON bulk_upsert_decimal_ts_items (amount, recorded_at)
+      """)
+
+      t1_stored = ~U[2026-01-01 00:00:00.123000Z]
+      t2_stored = ~U[2026-01-02 00:00:00.500000Z]
+
+      %Ash.BulkResult{records: [existing1, existing2], errors: []} =
+        Ash.bulk_create!(
+          [
+            %{amount: Decimal.new("1.00"), recorded_at: t1_stored, version: 5, label: "v5"},
+            %{amount: Decimal.new("2.00"), recorded_at: t2_stored, version: 1, label: "v1"}
+          ],
+          DecimalTimestampKeyItem,
+          :upsert,
+          return_records?: true,
+          return_errors?: true,
+          sorted?: true
+        )
+
+      %Ash.BulkResult{records: with_skipped, errors: []} =
+        Ash.bulk_create!(
+          [
+            %{
+              amount: Decimal.new("1.0"),
+              recorded_at: ~U[2026-01-01 00:00:00.123Z],
+              version: 3,
+              label: "skip"
+            },
+            %{
+              amount: Decimal.new("2.0"),
+              recorded_at: ~U[2026-01-02 00:00:00.5Z],
+              version: 4,
+              label: "v4"
+            }
+          ],
+          DecimalTimestampKeyItem,
+          :upsert,
+          upsert_condition: expr(version < upsert_conflict(:version)),
+          return_records?: true,
+          return_skipped_upsert?: true,
+          return_errors?: true,
+          sorted?: true
+        )
+
+      assert [skipped1, updated2] = with_skipped
+      assert skipped1.id == existing1.id
+      assert skipped1.label == "v5"
+      assert Ash.Resource.get_metadata(skipped1, :upsert_skipped) == true
+      assert updated2.id == existing2.id
+      assert updated2.label == "v4"
+      refute Ash.Resource.get_metadata(updated2, :upsert_skipped)
+    end
+
+    test "conditional bulk upsert preserves multiple nil keys under NULLS DISTINCT alongside a skipped conflict" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE bulk_upsert_nullable_key_items (
+        id uuid PRIMARY KEY,
+        code text,
+        label text NOT NULL
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX bulk_upsert_nullable_key_items_unique_code_index
+        ON bulk_upsert_nullable_key_items (code)
+      """)
+
+      %Ash.BulkResult{records: [existing], errors: []} =
+        Ash.bulk_create!(
+          [%{code: "dup", label: "keep"}],
+          NullableKeyItem,
+          :upsert,
+          return_records?: true,
+          return_errors?: true
+        )
+
+      %Ash.BulkResult{records: records, errors: []} =
+        Ash.bulk_create!(
+          [
+            %{code: nil, label: "first-nil"},
+            %{code: "dup", label: "keep"},
+            %{code: nil, label: "second-nil"}
+          ],
+          NullableKeyItem,
+          :upsert,
+          upsert_condition: expr(label != upsert_conflict(:label)),
+          return_records?: true,
+          return_skipped_upsert?: true,
+          return_errors?: true,
+          sorted?: true
+        )
+
+      assert [nil_first, skipped_dup, nil_second] = records
+      assert nil_first.label == "first-nil"
+      assert nil_first.code == nil
+      refute Ash.Resource.get_metadata(nil_first, :upsert_skipped)
+
+      assert skipped_dup.id == existing.id
+      assert Ash.Resource.get_metadata(skipped_dup, :upsert_skipped) == true
+
+      assert nil_second.label == "second-nil"
+      assert nil_second.code == nil
+      refute Ash.Resource.get_metadata(nil_second, :upsert_skipped)
+      refute nil_first.id == nil_second.id
+    end
+
+    @tag :postgres_15
+    test "conditional bulk upsert reloads skipped nil keys under nils_distinct?: false via IS NULL" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE bulk_upsert_nils_not_distinct_items (
+        id uuid PRIMARY KEY,
+        code text NOT NULL,
+        scope text,
+        version integer NOT NULL
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX bulk_upsert_nils_not_distinct_items_unique_code_scope_index
+        ON bulk_upsert_nils_not_distinct_items (code, scope) NULLS NOT DISTINCT
+      """)
+
+      %Ash.BulkResult{records: [_other, existing_alpha, existing_gamma], errors: []} =
+        Ash.bulk_create!(
+          [
+            %{code: "alpha", scope: "other", version: 99},
+            %{code: "alpha", scope: nil, version: 5},
+            %{code: "gamma", scope: nil, version: 7}
+          ],
+          NilsNotDistinctKeyItem,
+          :upsert,
+          return_records?: true,
+          return_errors?: true,
+          sorted?: true
+        )
+
+      %Ash.BulkResult{records: records, errors: []} =
+        Ash.bulk_create!(
+          [
+            %{code: "alpha", version: 2},
+            %{code: "gamma", scope: nil, version: 3},
+            %{code: "beta", scope: nil, version: 1}
+          ],
+          NilsNotDistinctKeyItem,
+          :upsert,
+          upsert_condition: expr(version < upsert_conflict(:version)),
+          return_records?: true,
+          return_skipped_upsert?: true,
+          return_errors?: true,
+          sorted?: true
+        )
+
+      assert [skipped_alpha, skipped_gamma, inserted_beta] = records
+      assert skipped_alpha.id == existing_alpha.id
+      assert skipped_alpha.version == 5
+      assert Ash.Resource.get_metadata(skipped_alpha, :upsert_skipped) == true
+      assert skipped_gamma.id == existing_gamma.id
+      assert skipped_gamma.version == 7
+      assert Ash.Resource.get_metadata(skipped_gamma, :upsert_skipped) == true
+      assert inserted_beta.code == "beta"
+      assert inserted_beta.scope == nil
+      refute Ash.Resource.get_metadata(inserted_beta, :upsert_skipped)
+    end
+
+    test "conditional bulk upsert correlates pure Ash calculation identity keys with select: [:id]" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE bulk_upsert_pure_calc_items (
+        id uuid PRIMARY KEY,
+        email text NOT NULL,
+        version integer NOT NULL,
+        label text
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX bulk_upsert_pure_calc_items_unique_lower_email_index
+        ON bulk_upsert_pure_calc_items (lower(email))
+      """)
+
+      %Ash.BulkResult{records: [alice, bob], errors: []} =
+        Ash.bulk_create!(
+          [
+            %{email: "Alice@Example.com", version: 5, label: "keep"},
+            %{email: "Bob@Example.com", version: 1, label: "old"}
+          ],
+          PureCalcIdentityItem,
+          :upsert,
+          return_records?: true,
+          return_errors?: true,
+          sorted?: true
+        )
+
+      %Ash.BulkResult{records: records, errors: []} =
+        Ash.bulk_create!(
+          [
+            %{email: "alice@example.com", version: 2, label: "skip"},
+            %{email: "BOB@EXAMPLE.COM", version: 3, label: "new"}
+          ],
+          PureCalcIdentityItem,
+          :upsert,
+          upsert_condition: expr(version < upsert_conflict(:version)),
+          select: [:id],
+          return_records?: true,
+          return_skipped_upsert?: true,
+          return_errors?: true,
+          sorted?: true
+        )
+
+      assert [skipped_alice, updated_bob] = records
+      assert skipped_alice.id == alice.id
+      assert Ash.Resource.get_metadata(skipped_alice, :upsert_skipped) == true
+      assert updated_bob.id == bob.id
+      refute Ash.Resource.get_metadata(updated_bob, :upsert_skipped)
+    end
+
+    test "conditional bulk upsert returns an explicit error on skipped opaque SQL fragment calculation identities" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE bulk_upsert_calc_identity_items (
+        id uuid PRIMARY KEY,
+        email text NOT NULL,
+        label text
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX bulk_upsert_calc_identity_items_unique_lower_email_index
+        ON bulk_upsert_calc_identity_items (lower(email))
+      """)
+
+      Ash.bulk_create!(
+        [%{email: "alice@example.com", label: "keep"}],
+        CalcIdentityItem,
+        :upsert,
+        return_records?: true
+      )
+
+      result =
+        Ash.bulk_create(
+          [
+            %{email: "ALICE@EXAMPLE.COM", label: "keep"},
+            %{email: "bob@example.com", label: "new"}
+          ],
+          CalcIdentityItem,
+          :upsert,
+          upsert_condition: expr(label != upsert_conflict(:label)),
+          return_records?: true,
+          return_errors?: true
+        )
+
+      assert result.status == :error
+
+      assert Enum.any?(result.errors, fn err ->
+               Exception.message(err) =~ "calculation identity key :lower_email"
+             end)
+    end
+
+    test "conditional bulk upsert returns an explicit error on skipped omitted DB-defaulted conflict keys" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE bulk_upsert_db_default_items (
+        id uuid PRIMARY KEY,
+        email text NOT NULL,
+        cell_id text NOT NULL DEFAULT 'us-east-1',
+        label text
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX bulk_upsert_db_default_items_unique_email_cell_index
+        ON bulk_upsert_db_default_items (email, cell_id)
+      """)
+
+      AshPostgres.TestRepo.query!(
+        "INSERT INTO bulk_upsert_db_default_items (id, email, cell_id, label) VALUES ($1, 'a@example.com', 'us-east-1', 'keep'), ($2, 'a@example.com', 'eu-west-1', 'other-cell')",
+        [Ecto.UUID.dump!(Ash.UUID.generate()), Ecto.UUID.dump!(Ash.UUID.generate())]
+      )
+
+      result =
+        Ash.bulk_create(
+          [
+            %{email: "a@example.com", label: "keep"},
+            %{email: "b@example.com", label: "new"}
+          ],
+          DbDefaultKeyItem,
+          :upsert,
+          upsert_condition: expr(label != upsert_conflict(:label)),
+          return_records?: true,
+          return_skipped_upsert?: true,
+          return_errors?: true
+        )
+
+      assert result.status == :error
+
+      assert Enum.any?(result.errors, fn err ->
+               Exception.message(err) =~
+                 "conflict key :cell_id is omitted and populated by the database"
+             end)
+    end
+
+    test "conditional bulk upsert returns an explicit error on skipped create_atomics conflict keys" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE bulk_upsert_atomic_key_items (
+        id uuid PRIMARY KEY,
+        code text NOT NULL,
+        bucket text NOT NULL,
+        label text
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX bulk_upsert_atomic_key_items_unique_code_bucket_index
+        ON bulk_upsert_atomic_key_items (code, bucket)
+      """)
+
+      Ash.bulk_create!(
+        [%{code: "a", bucket: "shared", label: "keep"}],
+        AtomicKeyItem,
+        :upsert,
+        return_records?: true
+      )
+
+      result =
+        Ash.bulk_create(
+          [
+            %{code: "a", label: "keep"},
+            %{code: "b", label: "new"}
+          ],
+          AtomicKeyItem,
+          :upsert_atomic_bucket,
+          upsert_condition: expr(label != upsert_conflict(:label)),
+          return_records?: true,
+          return_errors?: true
+        )
+
+      assert result.status == :error
+
+      assert Enum.any?(result.errors, fn err ->
+               Exception.message(err) =~ "conflict key :bucket is set via `create_atomics`"
+             end)
+    end
+
+    test "conditional bulk upsert rejects ambiguous duplicate conflict keys when one skips and one updates" do
+      AshPostgres.TestRepo.query!("""
+      CREATE TABLE bulk_upsert_cistring_key_items (
+        id uuid PRIMARY KEY,
+        email citext NOT NULL,
+        label text
+      )
+      """)
+
+      AshPostgres.TestRepo.query!("""
+      CREATE UNIQUE INDEX bulk_upsert_cistring_key_items_unique_email_index
+        ON bulk_upsert_cistring_key_items (email)
+      """)
+
+      Ash.bulk_create!(
+        [%{email: "alice@example.com", label: "keep"}],
+        CiStringKeyItem,
+        :upsert,
+        return_records?: true
+      )
+
+      result =
+        Ash.bulk_create(
+          [
+            %{email: "alice@example.com", label: "keep"},
+            %{email: "ALICE@EXAMPLE.COM", label: "changed"}
+          ],
+          CiStringKeyItem,
+          :upsert,
+          upsert_condition: expr(label != upsert_conflict(:label)),
+          return_records?: true,
+          return_errors?: true
+        )
+
+      assert result.status == :error
+
+      assert Enum.any?(result.errors, fn err ->
+               Exception.message(err) =~ "duplicate conflict keys"
+             end)
+
+      # When every duplicate row in the batch is skipped, there is no ambiguity.
+      %Ash.BulkResult{records: all_skipped, errors: []} =
+        Ash.bulk_create!(
+          [
+            %{email: "alice@example.com", label: "keep"},
+            %{email: "ALICE@EXAMPLE.COM", label: "keep"}
+          ],
+          CiStringKeyItem,
+          :upsert,
+          upsert_condition: expr(label != upsert_conflict(:label)),
+          return_records?: true,
+          return_skipped_upsert?: true,
+          return_errors?: true,
+          sorted?: true
+        )
+
+      assert length(all_skipped) == 2
+      assert Enum.all?(all_skipped, &(Ash.Resource.get_metadata(&1, :upsert_skipped) == true))
     end
   end
 end

@@ -2731,7 +2731,13 @@ defmodule AshPostgres.DataLayer do
       manage_tenant_create? = AshPostgres.DataLayer.Info.manage_tenant_create?(resource)
 
       opts =
-        case bulk_create_returning(resource, options, conditional_upsert?, manage_tenant_create?) do
+        case bulk_create_returning(
+               resource,
+               Enum.at(changesets, 0),
+               options,
+               conditional_upsert?,
+               manage_tenant_create?
+             ) do
           nil -> opts
           returning -> Keyword.put(opts, :returning, returning)
         end
@@ -2815,7 +2821,7 @@ defmodule AshPostgres.DataLayer do
                     {:ok, tagged}
 
                   :mismatch when conditional_upsert? ->
-                    correlate_skipped_upserts(resource, changesets, results, options)
+                    correlate_conditional_upserts(resource, changesets, results, options)
 
                   :mismatch ->
                     {:error,
@@ -2864,7 +2870,13 @@ defmodule AshPostgres.DataLayer do
     end
   end
 
-  defp bulk_create_returning(resource, options, conditional_upsert?, manage_tenant_create?) do
+  defp bulk_create_returning(
+         resource,
+         sample_changeset,
+         options,
+         conditional_upsert?,
+         manage_tenant_create?
+       ) do
     cond do
       options.return_records? ->
         returning =
@@ -2875,18 +2887,15 @@ defmodule AshPostgres.DataLayer do
           end
 
         # Only conditional bulk upserts (`DO UPDATE ... WHERE`) can skip rows and fall back to
-        # key-based correlation, so only they need unselected identity keys read back in
-        # `RETURNING`. `Ash.Actions.Helpers.select/2` masks any extra fields out afterwards.
-        # Identity keys that aren't attributes (e.g. a calculation identity) have no column to
-        # return and are left out.
+        # key-based correlation, so only they need unselected identity keys (and the local
+        # source attributes of calculation identity keys) read back in `RETURNING`.
+        # `Ash.Actions.Helpers.select/2` masks any extra fields out afterwards.
         returning =
           if conditional_upsert? && !options[:single?] && is_list(returning) do
-            correlation_keys =
-              resource
-              |> upsert_correlation_keys(options)
-              |> Enum.filter(&Ash.Resource.Info.attribute(resource, &1))
+            correlation_attributes =
+              upsert_returning_attributes(resource, sample_changeset, options)
 
-            Enum.uniq(returning ++ correlation_keys)
+            Enum.uniq(returning ++ correlation_attributes)
           else
             returning
           end
@@ -2950,15 +2959,6 @@ defmodule AshPostgres.DataLayer do
     end
   end
 
-  # The correlation key for a changeset. `Map.take/2` would drop identity keys the changeset
-  # never set (a nullable field left `nil`, common with `nils_distinct?: false` identities),
-  # producing a key with fewer fields than the returned row's `Map.take(row, keys)` - so it
-  # would never match and the record would be dropped. Build the key over every identity key,
-  # defaulting the unset ones to `nil`, so both sides have the same shape.
-  defp changeset_correlation_key(changeset, keys) do
-    Map.new(keys, fn key -> {key, Map.get(changeset.attributes, key)} end)
-  end
-
   # Single-pass zip and `:bulk_action_ref` tagging without counting either list. Succeeds iff
   # `results` and `changesets` have the exact same length; otherwise stops as soon as either list
   # ends so conditional upserts fall back to skipped-row correlation and unconditional creates
@@ -2978,88 +2978,462 @@ defmodule AshPostgres.DataLayer do
 
   defp zip_tag_exact(_, _, _), do: :mismatch
 
-  defp correlate_skipped_upserts(resource, changesets, results, options) do
-    identity = options[:identity]
-    keys = upsert_correlation_keys(resource, options)
+  defp upsert_returning_attributes(resource, sample_changeset, options) do
+    resource
+    |> upsert_correlation_keys(options)
+    |> Enum.flat_map(&correlation_key_source_attributes(resource, sample_changeset, &1))
+    |> Enum.uniq()
+  end
 
-    results_by_identity =
-      Enum.into(results, %{}, fn r ->
-        {Map.take(r, keys), r}
-      end)
+  defp correlation_key_source_attributes(resource, sample_changeset, key) do
+    case Ash.Resource.Info.field(resource, key) do
+      %Ash.Resource.Attribute{} ->
+        [key]
 
-    skipped_upserts =
-      if options[:return_skipped_upsert?] do
-        reload_skipped_upserts_by_key(resource, changesets, results_by_identity, keys, identity)
-      else
-        %{}
-      end
+      %Ash.Resource.Calculation{} = resource_calc ->
+        case resolve_calculation_key_expression(resource, sample_changeset, resource_calc) do
+          {:ok, expr} ->
+            expr
+            |> calculation_source_fields()
+            |> Enum.filter(&Ash.Resource.Info.attribute(resource, &1))
 
-    case skipped_upserts do
-      {:error, error} ->
-        {:error, error}
+          :error ->
+            []
+        end
 
-      skipped_upserts ->
-        tagged =
-          changesets
-          |> Enum.map(fn changeset ->
-            key = changeset_correlation_key(changeset, keys)
-
-            case Map.get(results_by_identity, key, Map.get(skipped_upserts, key)) do
-              nil ->
-                nil
-
-              record ->
-                Ash.Resource.put_metadata(
-                  record,
-                  :bulk_action_ref,
-                  changeset.context[:bulk_create][:ref]
-                )
-            end
-          end)
-          |> Enum.filter(& &1)
-
-        {:ok, tagged}
+      _ ->
+        []
     end
   end
 
-  defp reload_skipped_upserts_by_key(resource, changesets, results_by_identity, keys, identity) do
-    [changeset | _] = changesets
+  # When a conditional bulk upsert returns fewer rows than input changesets (`m < n`), PostgreSQL
+  # still emits `RETURNING` rows as a strict order-preserving subsequence of `VALUES`. Walk both
+  # lists in order using `Ash.Type.equal?/4` (with `Comp.equal?/2` for calendar precision
+  # differences) and `Ash.Expr.eval/2` for pure Ash calculation identity keys, reload unmatched
+  # skipped rows via an indexable `Ash.Query` when `return_skipped_upsert?: true`, and return an
+  # explicit error rather than silently dropping or mis-correlating rows when a conflict key cannot
+  # be resolved in Elixir.
+  defp correlate_conditional_upserts(resource, changesets, results, options) do
+    [sample_changeset | _] = changesets
+    keys = upsert_correlation_keys(resource, options)
+    identity = options[:identity]
 
-    skipped_filter =
-      changesets
-      |> Enum.filter(fn cs ->
-        not Map.has_key?(results_by_identity, changeset_correlation_key(cs, keys))
-      end)
-      |> Enum.map(fn cs ->
-        cs.attributes
-        |> Map.take(keys)
-        |> Keyword.new()
-      end)
+    with {:ok, key_specs} <- build_correlation_key_specs(resource, sample_changeset, keys),
+         {:ok, indexed_entries} <-
+           map_ok(Enum.with_index(changesets), fn {changeset, index} ->
+             with {:ok, kvs} <- extract_changeset_key_values(resource, changeset, key_specs) do
+               {:ok, {index, changeset, kvs}}
+             end
+           end),
+         {:ok, results_with_keys} <-
+           extract_rows_key_values(resource, results, sample_changeset, key_specs),
+         {:ok, matched_pairs, skipped_entries} <-
+           match_results_in_order(results_with_keys, indexed_entries, key_specs, [], []),
+         :ok <-
+           check_duplicate_conflicting_skips(matched_pairs, skipped_entries, identity, key_specs),
+         {:ok, skipped_pairs} <-
+           maybe_reload_skipped_upserts(
+             resource,
+             skipped_entries,
+             sample_changeset,
+             identity,
+             key_specs,
+             options
+           ) do
+      matched_records =
+        Enum.map(matched_pairs, fn {index, record, changeset, _key_values} ->
+          {index, record, changeset}
+        end)
 
-    case skipped_filter do
-      [] ->
-        %{}
+      records =
+        (matched_records ++ skipped_pairs)
+        |> Enum.sort_by(&elem(&1, 0))
+        |> Enum.map(fn {_index, record, changeset} ->
+          Ash.Resource.put_metadata(
+            record,
+            :bulk_action_ref,
+            changeset.context[:bulk_create][:ref]
+          )
+        end)
 
-      skipped_filter ->
-        ash_query =
-          resource
-          |> Ash.Query.do_filter(or: skipped_filter)
-          |> then(fn
-            query when is_nil(identity) or is_nil(identity.where) -> query
-            query -> Ash.Query.do_filter(query, identity.where)
-          end)
-          |> Ash.Query.set_tenant(changeset.tenant)
-          |> filter_by_attribute_tenant(changeset.tenant)
-
-        with {:ok, ecto_query} <- Ash.Query.data_layer_query(ash_query),
-             {:ok, reloaded} <- run_query(ecto_query, resource) do
-          reloaded
-          |> Enum.map(&Ash.Resource.put_metadata(&1, :upsert_skipped, true))
-          |> Enum.reduce(%{}, fn r, acc ->
-            Map.put(acc, Map.take(r, keys), r)
-          end)
-        end
+      {:ok, records}
     end
+  end
+
+  defp build_correlation_key_specs(resource, sample_changeset, keys) do
+    migration_defaults = AshPostgres.DataLayer.Info.migration_defaults(resource)
+
+    map_ok(keys, fn key ->
+      build_correlation_key_spec(resource, sample_changeset, key, migration_defaults)
+    end)
+  end
+
+  defp build_correlation_key_spec(resource, sample_changeset, key, migration_defaults) do
+    case Ash.Resource.Info.field(resource, key) do
+      %Ash.Resource.Attribute{} = attr ->
+        {:ok,
+         %{
+           kind: :attribute,
+           key: key,
+           type: attr.type,
+           constraints: attr.constraints,
+           requires_explicit?:
+             attr.generated? || Keyword.has_key?(migration_defaults, key) || not attr.allow_nil?
+         }}
+
+      %Ash.Resource.Calculation{} = resource_calc ->
+        build_calculation_key_spec(resource, sample_changeset, resource_calc, migration_defaults)
+
+      _ ->
+        {:error,
+         invalid_correlation_error(
+           "cannot correlate skipped bulk upsert rows on unknown conflict key #{inspect(key)}"
+         )}
+    end
+  end
+
+  defp build_calculation_key_spec(resource, sample_changeset, resource_calc, migration_defaults) do
+    with {:ok, expr} <-
+           resolve_calculation_key_expression(resource, sample_changeset, resource_calc),
+         false <- Enum.any?(Ash.Filter.list_refs(expr), &(&1.relationship_path != [])) do
+      source_specs =
+        expr
+        |> calculation_source_fields()
+        |> Enum.uniq()
+        |> Enum.map(fn field ->
+          attr = Ash.Resource.Info.attribute(resource, field)
+
+          {field,
+           not is_nil(attr) &&
+             (attr.generated? || Keyword.has_key?(migration_defaults, field) ||
+                not attr.allow_nil?)}
+        end)
+
+      {:ok,
+       %{
+         kind: :calculation,
+         key: resource_calc.name,
+         type: resource_calc.type,
+         constraints: resource_calc.constraints,
+         expr: expr,
+         source_specs: source_specs
+       }}
+    else
+      true ->
+        {:error,
+         invalid_correlation_error(
+           "cannot correlate skipped bulk upsert rows on calculation identity key #{inspect(resource_calc.name)} because it references a relationship"
+         )}
+
+      :error ->
+        {:error,
+         invalid_correlation_error(
+           "cannot correlate skipped bulk upsert rows on calculation identity key #{inspect(resource_calc.name)} because it does not define an expression"
+         )}
+    end
+  end
+
+  defp resolve_calculation_key_expression(
+         resource,
+         changeset,
+         %Ash.Resource.Calculation{calculation: {module, opts}} = resource_calc
+       ) do
+    if Ash.Resource.Calculation.has_expression?(module) do
+      {:ok, calculation} =
+        Ash.Query.Calculation.new(
+          resource_calc.name,
+          module,
+          opts,
+          resource_calc.type,
+          resource_calc.constraints
+        )
+
+      calculation =
+        Ash.Actions.Read.add_calc_context(
+          calculation,
+          changeset.context[:private][:actor],
+          changeset.context[:private][:authorize?],
+          changeset.tenant,
+          changeset.context[:private][:tracer],
+          changeset.domain,
+          resource,
+          parent_stack: []
+        )
+
+      {:ok, calculation.module.expression(calculation.opts, calculation.context)}
+    else
+      :error
+    end
+  end
+
+  defp resolve_calculation_key_expression(_resource, _changeset, _calc), do: :error
+
+  defp extract_changeset_key_values(resource, changeset, key_specs) do
+    map_ok(key_specs, &extract_changeset_key_value(resource, changeset, &1))
+  end
+
+  defp extract_changeset_key_value(
+         _resource,
+         changeset,
+         %{kind: :attribute, key: key, requires_explicit?: requires_explicit?}
+       ) do
+    cond do
+      Keyword.has_key?(changeset.create_atomics, key) ->
+        {:error,
+         invalid_correlation_error(
+           "cannot correlate skipped bulk upsert rows when conflict key #{inspect(key)} is set via `create_atomics`"
+         )}
+
+      Map.has_key?(changeset.attributes, key) ->
+        {:ok, {key, Map.get(changeset.attributes, key)}}
+
+      requires_explicit? ->
+        {:error,
+         invalid_correlation_error(
+           "cannot correlate skipped bulk upsert rows when conflict key #{inspect(key)} is omitted and populated by the database"
+         )}
+
+      true ->
+        {:ok, {key, nil}}
+    end
+  end
+
+  defp extract_changeset_key_value(
+         resource,
+         changeset,
+         %{kind: :calculation, key: key, expr: expr, source_specs: source_specs}
+       ) do
+    with :ok <- check_calculation_sources_on_changeset(changeset, key, source_specs) do
+      eval_calculation_key(resource, changeset, key, expr, struct(resource, changeset.attributes))
+    end
+  end
+
+  defp check_calculation_sources_on_changeset(changeset, key, source_specs) do
+    Enum.reduce_while(source_specs, :ok, fn {field, requires_explicit?}, :ok ->
+      cond do
+        Keyword.has_key?(changeset.create_atomics, field) ->
+          {:halt,
+           {:error,
+            invalid_correlation_error(
+              "cannot correlate skipped bulk upsert rows on calculation identity key #{inspect(key)} when #{inspect(field)} is set via `create_atomics`"
+            )}}
+
+        requires_explicit? && not Map.has_key?(changeset.attributes, field) ->
+          {:halt,
+           {:error,
+            invalid_correlation_error(
+              "cannot correlate skipped bulk upsert rows on calculation identity key #{inspect(key)} when #{inspect(field)} is omitted and populated by the database"
+            )}}
+
+        true ->
+          {:cont, :ok}
+      end
+    end)
+  end
+
+  defp extract_rows_key_values(resource, rows, sample_changeset, key_specs) do
+    map_ok(rows, fn row ->
+      with {:ok, kvs} <-
+             map_ok(key_specs, fn
+               %{kind: :attribute, key: key} ->
+                 {:ok, {key, Map.get(row, key)}}
+
+               %{kind: :calculation, key: key, expr: expr} ->
+                 eval_calculation_key(resource, sample_changeset, key, expr, row)
+             end) do
+        {:ok, {row, kvs}}
+      end
+    end)
+  end
+
+  defp eval_calculation_key(resource, changeset, key, expr, record) do
+    case Ash.Expr.eval(expr,
+           record: record,
+           resource: resource,
+           domain: changeset.domain,
+           actor: changeset.context[:private][:actor],
+           tenant: changeset.tenant,
+           unknown_on_unknown_refs?: true
+         ) do
+      {:ok, value} ->
+        {:ok, {key, value}}
+
+      :unknown ->
+        {:error,
+         invalid_correlation_error(
+           "cannot correlate skipped bulk upsert rows on calculation identity key #{inspect(key)} because its expression cannot be evaluated in Elixir"
+         )}
+
+      {:error, error} ->
+        {:error, Ash.Error.to_ash_error(error)}
+    end
+  end
+
+  defp match_results_in_order([], remaining_entries, _key_specs, matched, skipped) do
+    {:ok, Enum.reverse(matched), Enum.reverse(skipped, remaining_entries)}
+  end
+
+  defp match_results_in_order([_ | _], [], _key_specs, _matched, _skipped) do
+    {:error,
+     invalid_correlation_error(
+       "cannot correlate skipped bulk upsert rows because a returned row did not match any remaining changeset in order (for example, a conflict key populated by a database default or trigger)"
+     )}
+  end
+
+  defp match_results_in_order(
+         [{row, row_key_values} | rest_rows] = rows,
+         [{index, changeset, cs_key_values} = entry | rest_entries],
+         key_specs,
+         matched,
+         skipped
+       ) do
+    if key_values_equal?(row_key_values, cs_key_values, key_specs) do
+      match_results_in_order(
+        rest_rows,
+        rest_entries,
+        key_specs,
+        [{index, row, changeset, cs_key_values} | matched],
+        skipped
+      )
+    else
+      match_results_in_order(rows, rest_entries, key_specs, matched, [entry | skipped])
+    end
+  end
+
+  defp check_duplicate_conflicting_skips(matched_pairs, skipped_entries, identity, key_specs) do
+    nils_distinct? = is_nil(identity) || identity.nils_distinct? != false
+
+    ambiguous? =
+      Enum.any?(matched_pairs, fn {_index, _row, _cs, matched_keys} ->
+        conflicting_key_values?(matched_keys, nils_distinct?) &&
+          Enum.any?(skipped_entries, fn {_s_idx, _s_cs, skipped_keys} ->
+            key_values_equal?(matched_keys, skipped_keys, key_specs)
+          end)
+      end)
+
+    if ambiguous? do
+      {:error,
+       invalid_correlation_error(
+         "cannot correlate skipped bulk upsert rows when a batch contains duplicate conflict keys and rows for that key are both returned and skipped"
+       )}
+    else
+      :ok
+    end
+  end
+
+  defp conflicting_key_values?(key_values, true) do
+    not Enum.any?(key_values, fn {_key, value} -> is_nil(value) end)
+  end
+
+  defp conflicting_key_values?(_key_values, false), do: true
+
+  defp maybe_reload_skipped_upserts(
+         resource,
+         skipped_entries,
+         sample_changeset,
+         identity,
+         key_specs,
+         options
+       ) do
+    if options[:return_skipped_upsert?] && skipped_entries != [] do
+      reload_skipped_upserts(resource, skipped_entries, sample_changeset, identity, key_specs)
+    else
+      {:ok, []}
+    end
+  end
+
+  defp reload_skipped_upserts(resource, skipped_entries, sample_changeset, identity, key_specs) do
+    skipped_filters =
+      Enum.map(skipped_entries, fn {_index, _changeset, key_values} ->
+        key_values_to_filter(key_values)
+      end)
+
+    ash_query =
+      resource
+      |> Ash.Query.do_filter(or: skipped_filters)
+      |> then(fn
+        query when is_nil(identity) or is_nil(identity.where) -> query
+        query -> Ash.Query.do_filter(query, identity.where)
+      end)
+      |> maybe_put_data_layer_context(sample_changeset)
+      |> Ash.Query.set_tenant(sample_changeset.tenant)
+      |> filter_by_attribute_tenant(sample_changeset.tenant)
+
+    with {:ok, ecto_query} <- Ash.Query.data_layer_query(ash_query),
+         {:ok, reloaded_rows} <- run_query(ecto_query, resource),
+         {:ok, reloaded_with_keys} <-
+           extract_rows_key_values(resource, reloaded_rows, sample_changeset, key_specs) do
+      pairs =
+        Enum.flat_map(skipped_entries, fn {index, changeset, cs_key_values} ->
+          case Enum.find(reloaded_with_keys, fn {_row, row_key_values} ->
+                 key_values_equal?(row_key_values, cs_key_values, key_specs)
+               end) do
+            {row, _row_key_values} ->
+              [{index, Ash.Resource.put_metadata(row, :upsert_skipped, true), changeset}]
+
+            nil ->
+              []
+          end
+        end)
+
+      {:ok, pairs}
+    end
+  end
+
+  defp key_values_to_filter(key_values) do
+    Enum.map(key_values, fn {key, value} ->
+      {key, if(is_nil(value), do: [is_nil: true], else: value)}
+    end)
+  end
+
+  defp maybe_put_data_layer_context(query, changeset) do
+    case changeset.context[:data_layer] do
+      %{} = data_layer_context when map_size(data_layer_context) > 0 ->
+        Ash.Query.set_context(query, %{data_layer: data_layer_context})
+
+      _ ->
+        query
+    end
+  end
+
+  defp key_values_equal?(left_values, right_values, key_specs) do
+    [left_values, right_values, key_specs]
+    |> Enum.zip()
+    |> Enum.all?(fn {{_lk, left}, {_rk, right}, spec} ->
+      values_equal?(spec.type, spec.constraints, left, right)
+    end)
+  end
+
+  defp values_equal?(_type, _constraints, nil, nil), do: true
+  defp values_equal?(_type, _constraints, nil, _right), do: false
+  defp values_equal?(_type, _constraints, _left, nil), do: false
+
+  defp values_equal?(type, constraints, left, right) do
+    Ash.Type.equal?(type, left, right, constraints) ||
+      (comparable_calendar_pair?(left, right) && Comp.equal?(left, right))
+  end
+
+  defp comparable_calendar_pair?(%struct{}, %struct{})
+       when struct in [DateTime, NaiveDateTime, Time, Date],
+       do: true
+
+  defp comparable_calendar_pair?(_, _), do: false
+
+  defp map_ok(enum, fun) do
+    Enum.reduce_while(enum, {:ok, []}, fn item, {:ok, acc} ->
+      case fun.(item) do
+        {:ok, value} -> {:cont, {:ok, [value | acc]}}
+        {:error, error} -> {:halt, {:error, error}}
+      end
+    end)
+    |> case do
+      {:ok, values} -> {:ok, Enum.reverse(values)}
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  defp invalid_correlation_error(message) do
+    Ash.Error.Changes.InvalidChanges.exception(message: message)
   end
 
   @impl true
@@ -4565,49 +4939,37 @@ defmodule AshPostgres.DataLayer do
              return_records?: true
            }) do
         {:ok, []} ->
-          key_filters =
-            Enum.map(keys, fn key ->
-              value =
-                Ash.Changeset.get_attribute(changeset, key) || Map.get(changeset.params, key) ||
-                  Map.get(changeset.params, to_string(key))
+          case build_single_skipped_upsert_query(resource, changeset, keys, identity) do
+            {:ok, ash_query} ->
+              {:ok,
+               {:upsert_skipped, ash_query,
+                fn ->
+                  with {:ok, ecto_query} <- Ash.Query.data_layer_query(ash_query),
+                       {:ok, results} <- run_query(ecto_query, resource) do
+                    case results do
+                      [result] ->
+                        {:ok, Ash.Resource.put_metadata(result, :upsert_skipped, true)}
 
-              {key,
-               if is_nil(value) do
-                 [is_nil: true]
-               else
-                 value
-               end}
-            end)
+                      # e.g. an `all_tenants?` identity conflicting with another tenant's record
+                      [] ->
+                        {:error,
+                         Ash.Error.Changes.StaleRecord.exception(
+                           resource: resource,
+                           filter: changeset.filter
+                         )}
+                    end
+                  end
+                end}}
 
-          ash_query =
-            resource
-            |> Ash.Query.do_filter(and: [key_filters])
-            |> then(fn
-              query when is_nil(identity) or is_nil(identity.where) -> query
-              query -> Ash.Query.do_filter(query, identity.where)
-            end)
-            |> Ash.Query.set_tenant(changeset.tenant)
-            |> filter_by_attribute_tenant(changeset.tenant)
+            {:error, error} ->
+              ash_query =
+                resource
+                |> Ash.Query.new()
+                |> maybe_put_data_layer_context(changeset)
+                |> Ash.Query.set_tenant(changeset.tenant)
 
-          {:ok,
-           {:upsert_skipped, ash_query,
-            fn ->
-              with {:ok, ecto_query} <- Ash.Query.data_layer_query(ash_query),
-                   {:ok, results} <- run_query(ecto_query, resource) do
-                case results do
-                  [result] ->
-                    {:ok, Ash.Resource.put_metadata(result, :upsert_skipped, true)}
-
-                  # e.g. an `all_tenants?` identity conflicting with another tenant's record
-                  [] ->
-                    {:error,
-                     Ash.Error.Changes.StaleRecord.exception(
-                       resource: resource,
-                       filter: changeset.filter
-                     )}
-                end
-              end
-            end}}
+              {:ok, {:upsert_skipped, ash_query, fn -> {:error, error} end}}
+          end
 
         {:ok, [result]} ->
           {:ok, result}
@@ -4618,6 +4980,26 @@ defmodule AshPostgres.DataLayer do
         {:error, error} ->
           {:error, error}
       end
+    end
+  end
+
+  defp build_single_skipped_upsert_query(resource, changeset, keys, identity) do
+    with {:ok, key_specs} <- build_correlation_key_specs(resource, changeset, keys),
+         {:ok, key_values} <- extract_changeset_key_values(resource, changeset, key_specs) do
+      key_filters = key_values_to_filter(key_values)
+
+      ash_query =
+        resource
+        |> Ash.Query.do_filter(and: [key_filters])
+        |> then(fn
+          query when is_nil(identity) or is_nil(identity.where) -> query
+          query -> Ash.Query.do_filter(query, identity.where)
+        end)
+        |> maybe_put_data_layer_context(changeset)
+        |> Ash.Query.set_tenant(changeset.tenant)
+        |> filter_by_attribute_tenant(changeset.tenant)
+
+      {:ok, ash_query}
     end
   end
 
