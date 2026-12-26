@@ -354,6 +354,45 @@ defmodule AshPostgres.Test.UpsertTest do
     assert DateTime.compare(upserted.updated_at, past) == :eq
   end
 
+  describe "upserts that only change atomics on conflict" do
+    setup do
+      post =
+        Post
+        |> Ash.Changeset.for_create(:create, %{title: "title", price: 1})
+        |> Ash.Changeset.force_change_attribute(:updated_at, ~U[2000-01-01 00:00:00.000000Z])
+        |> Ash.create!()
+
+      %{post: post}
+    end
+
+    defp atomic_only_upsert(post, opts) do
+      Post
+      |> Ash.Changeset.for_create(:create, %{id: post.id, title: "ignored"},
+        upsert?: true,
+        upsert_fields: []
+      )
+      |> Ash.Changeset.atomic_update(:price, Ash.Expr.expr(price + 1))
+      |> Ash.create!(opts)
+    end
+
+    test "refresh update defaults", %{post: post} do
+      upserted = atomic_only_upsert(post, [])
+
+      assert upserted.id == post.id
+      assert upserted.title == "title"
+      assert upserted.price == 2
+      assert DateTime.after?(upserted.updated_at, post.updated_at)
+    end
+
+    test "leave update defaults alone with touch_update_defaults? false", %{post: post} do
+      upserted = atomic_only_upsert(post, touch_update_defaults?: false)
+
+      assert upserted.id == post.id
+      assert upserted.price == 2
+      assert upserted.updated_at == post.updated_at
+    end
+  end
+
   describe "upsert_action metadata" do
     # Derived from `RETURNING (xmax = 0)` on the `INSERT ... ON CONFLICT` statement.
     test "a created record is tagged :insert and an updated record is tagged :update" do
