@@ -2672,174 +2672,78 @@ defmodule AshPostgres.DataLayer do
     # updated as `:upsert_action` metadata. `MERGE` offers neither, which is why it is not used
     # for upserts even on PostgreSQL 17+.
     try do
-      opts =
+      upsert_opts =
         if options[:upsert?] do
           # Ash groups changesets by atomics before dispatching them to the data layer
           # this means that all changesets have the same atomics
           %{atomics: atomics, filter: filter} = Enum.at(changesets, 0)
+          keys = options[:upsert_keys] || Ash.Resource.Info.primary_key(resource)
 
-          query = from(row in source, as: ^0)
+          {effective_fields, no_op_upsert?, upsert_fields, update_defaults} =
+            resolve_upsert_set_fields(resource, changesets, keys, options)
 
-          query =
-            query
-            |> AshSql.Bindings.default_bindings(resource, AshPostgres.SqlImplementation)
-
-          upsert_set =
-            upsert_set(
-              resource,
-              changesets,
-              options[:upsert_keys] || Ash.Resource.Info.primary_key(resource),
-              options
-            )
-
-          on_conflict =
-            case AshSql.Atomics.query_with_atomics(
-                   resource,
-                   query,
-                   filter,
-                   atomics,
-                   %{},
-                   upsert_set
-                 ) do
-              {:empty, _query} ->
-                raise "Cannot upsert with no fields to specify in the upsert statement. This can only happen on resources without a primary key."
-
-              {:ok, query} ->
-                query
-
-              {:error, error} ->
-                raise Ash.Error.to_ash_error(error)
-            end
-
-          opts
-          |> Keyword.put(:on_conflict, on_conflict)
-          |> Keyword.put(
-            :conflict_target,
-            conflict_target(
-              resource,
-              options[:identity],
-              options[:upsert_keys] || Ash.Resource.Info.primary_key(resource)
-            )
-          )
-        else
-          opts
-        end
-
-      conditional_upsert? =
-        options[:upsert?] && match?(%{wheres: [_ | _]}, opts[:on_conflict])
-
-      manage_tenant_create? = AshPostgres.DataLayer.Info.manage_tenant_create?(resource)
-
-      opts =
-        case bulk_create_returning(resource, options, conditional_upsert?, manage_tenant_create?) do
-          nil -> opts
-          returning -> Keyword.put(opts, :returning, returning)
-        end
-
-      create_atomics = Map.get(Enum.at(changesets, 0), :create_atomics, [])
-
-      atomic_insert_values =
-        if create_atomics != [] do
-          # Hydrate expressions to convert Ash.Query.Call structs to proper function structs
-          create_atomics =
-            Enum.map(create_atomics, fn {key, expr} ->
-              case Ash.Filter.hydrate_refs(expr, %{resource: resource, public?: false}) do
-                {:ok, hydrated_expr} -> {key, hydrated_expr}
-                {:error, error} -> raise Ash.Error.to_ash_error(error)
-              end
-            end)
-
-          query = from(row in source, as: ^0)
-
-          query =
-            query
-            |> AshSql.Bindings.default_bindings(resource, AshPostgres.SqlImplementation)
-
-          case AshSql.Atomics.atomics_to_insert_values(resource, query, create_atomics) do
-            {:ok, values} -> values
-            {:error, error} -> raise Ash.Error.to_ash_error(error)
-          end
-        else
-          %{}
-        end
-
-      temporal_attribute =
-        if Ash.Resource.Info.temporal?(resource) do
-          Ash.Resource.Info.temporal_attribute(resource)
-        end
-
-      ecto_changesets =
-        Enum.map(changesets, fn cs ->
-          cs.attributes
-          |> Map.merge(atomic_insert_values)
-          |> maybe_put_temporal_period(temporal_attribute, cs)
-        end)
-
-      opts =
-        if schema = Enum.at(changesets, 0).context[:data_layer][:schema] do
-          Keyword.put(opts, :prefix, schema)
-        else
-          opts
-        end
-
-      result =
-        if options[:upsert?] do
-          with_savepoint(repo, opts[:on_conflict], fn ->
-            AshPostgres.Upsert.insert_all(repo,
-              resource: resource,
-              table: source_table(source, resource),
-              prefix: opts[:prefix],
-              entries: ecto_changesets,
-              on_conflict: opts[:on_conflict],
-              conflict_target: opts[:conflict_target],
-              returning: opts[:returning],
-              query_opts: Keyword.take(opts, [:timeout, :log, :telemetry_options])
-            )
-          end)
-        else
-          repo.insert_all(source, ecto_changesets, opts)
-        end
-
-      case result do
-        {_, nil} ->
-          :ok
-
-        {_, results} ->
-          if options.return_records? do
-            outcome =
-              if options[:single?] do
-                {:ok, results}
-              else
-                case zip_tag_exact(results, changesets, []) do
-                  {:ok, tagged} ->
-                    {:ok, tagged}
-
-                  :mismatch when conditional_upsert? ->
-                    correlate_skipped_upserts(resource, changesets, results, options)
-
-                  :mismatch ->
-                    {:error,
-                     Ash.Error.Changes.InvalidChanges.exception(
-                       message:
-                         "bulk create returned a different number of rows than input changesets (for example, a BEFORE trigger suppressed a row)"
-                     )}
-                end
-              end
-
-            with {:ok, records} <- outcome do
-              if manage_tenant_create? do
-                maybe_create_tenants!(resource, records)
-              end
-
-              {:ok, records}
-            end
+          if modifies_managed_tenant_template?(
+               resource,
+               effective_fields,
+               no_op_upsert?,
+               atomics
+             ) do
+            {:error,
+             Ash.Error.Changes.InvalidChanges.exception(
+               message:
+                 "Cannot currently upsert a resource that owns a tenant when updating tenant template attributes"
+             )}
           else
-            if manage_tenant_create? do
-              maybe_create_tenants!(resource, results)
-            end
+            query =
+              from(row in source, as: ^0)
+              |> AshSql.Bindings.default_bindings(resource, AshPostgres.SqlImplementation)
 
-            :ok
+            upsert_set =
+              build_upsert_set(
+                resource,
+                effective_fields,
+                no_op_upsert?,
+                upsert_fields,
+                update_defaults
+              )
+
+            on_conflict =
+              case AshSql.Atomics.query_with_atomics(
+                     resource,
+                     query,
+                     filter,
+                     atomics,
+                     %{},
+                     upsert_set
+                   ) do
+                {:empty, _query} ->
+                  raise "Cannot upsert with no fields to specify in the upsert statement. This can only happen on resources without a primary key."
+
+                {:ok, query} ->
+                  query
+
+                {:error, error} ->
+                  raise Ash.Error.to_ash_error(error)
+              end
+
+            {:ok,
+             opts
+             |> Keyword.put(:on_conflict, on_conflict)
+             |> Keyword.put(
+               :conflict_target,
+               conflict_target(resource, options[:identity], keys)
+             )}
           end
+        else
+          {:ok, opts}
+        end
+
+      case upsert_opts do
+        {:error, error} ->
+          {:error, error}
+
+        {:ok, opts} ->
+          run_bulk_create(resource, repo, source, changesets, opts, options)
       end
     rescue
       e ->
@@ -2861,6 +2765,125 @@ defmodule AshPostgres.DataLayer do
           {:bulk_create, ecto_changeset(changeset.data, changeset, :create, repo, false), repo},
           resource
         )
+    end
+  end
+
+  defp run_bulk_create(resource, repo, source, changesets, opts, options) do
+    conditional_upsert? =
+      options[:upsert?] && match?(%{wheres: [_ | _]}, opts[:on_conflict])
+
+    manage_tenant_create? = AshPostgres.DataLayer.Info.manage_tenant_create?(resource)
+
+    opts =
+      case bulk_create_returning(resource, options, conditional_upsert?, manage_tenant_create?) do
+        nil -> opts
+        returning -> Keyword.put(opts, :returning, returning)
+      end
+
+    create_atomics = Map.get(Enum.at(changesets, 0), :create_atomics, [])
+
+    atomic_insert_values =
+      if create_atomics != [] do
+        # Hydrate expressions to convert Ash.Query.Call structs to proper function structs
+        create_atomics =
+          Enum.map(create_atomics, fn {key, expr} ->
+            case Ash.Filter.hydrate_refs(expr, %{resource: resource, public?: false}) do
+              {:ok, hydrated_expr} -> {key, hydrated_expr}
+              {:error, error} -> raise Ash.Error.to_ash_error(error)
+            end
+          end)
+
+        query = from(row in source, as: ^0)
+
+        query =
+          query
+          |> AshSql.Bindings.default_bindings(resource, AshPostgres.SqlImplementation)
+
+        case AshSql.Atomics.atomics_to_insert_values(resource, query, create_atomics) do
+          {:ok, values} -> values
+          {:error, error} -> raise Ash.Error.to_ash_error(error)
+        end
+      else
+        %{}
+      end
+
+    temporal_attribute =
+      if Ash.Resource.Info.temporal?(resource) do
+        Ash.Resource.Info.temporal_attribute(resource)
+      end
+
+    ecto_changesets =
+      Enum.map(changesets, fn cs ->
+        cs.attributes
+        |> Map.merge(atomic_insert_values)
+        |> maybe_put_temporal_period(temporal_attribute, cs)
+      end)
+
+    opts =
+      if schema = Enum.at(changesets, 0).context[:data_layer][:schema] do
+        Keyword.put(opts, :prefix, schema)
+      else
+        opts
+      end
+
+    result =
+      if options[:upsert?] do
+        with_savepoint(repo, opts[:on_conflict], fn ->
+          AshPostgres.Upsert.insert_all(repo,
+            resource: resource,
+            table: source_table(source, resource),
+            prefix: opts[:prefix],
+            entries: ecto_changesets,
+            on_conflict: opts[:on_conflict],
+            conflict_target: opts[:conflict_target],
+            returning: opts[:returning],
+            query_opts: Keyword.take(opts, [:timeout, :log, :telemetry_options])
+          )
+        end)
+      else
+        repo.insert_all(source, ecto_changesets, opts)
+      end
+
+    case result do
+      {_, nil} ->
+        :ok
+
+      {_, results} ->
+        if options.return_records? do
+          outcome =
+            if options[:single?] do
+              {:ok, results}
+            else
+              case zip_tag_exact(results, changesets, []) do
+                {:ok, tagged} ->
+                  {:ok, tagged}
+
+                :mismatch when conditional_upsert? ->
+                  correlate_skipped_upserts(resource, changesets, results, options)
+
+                :mismatch ->
+                  {:error,
+                   Ash.Error.Changes.InvalidChanges.exception(
+                     message:
+                       "bulk create returned a different number of rows than input changesets (for example, a BEFORE trigger suppressed a row)"
+                   )}
+              end
+            end
+
+          with {:ok, records} <- outcome do
+            if manage_tenant_create? do
+              maybe_create_tenants!(resource, records)
+            end
+
+            {:ok, records}
+          end
+        else
+          if manage_tenant_create? do
+            maybe_create_tenants!(resource, results)
+          end
+
+          :ok
+        end
     end
   end
 
@@ -3303,7 +3326,7 @@ defmodule AshPostgres.DataLayer do
     fun.()
   end
 
-  defp upsert_set(resource, changesets, keys, options) do
+  defp resolve_upsert_set_fields(resource, changesets, keys, options) do
     attributes_changing_anywhere =
       changesets |> Enum.flat_map(&Map.keys(&1.attributes)) |> Enum.uniq()
 
@@ -3317,55 +3340,69 @@ defmodule AshPostgres.DataLayer do
     # We can't reference EXCLUDED if at least one of the changesets in the stream is not
     # changing the value (and we wouldn't want to even if we could as it would be unnecessary)
 
+    atomics = Enum.at(changesets, 0).atomics
+    atomic_keys = Keyword.keys(atomics)
+
     upsert_fields =
       (options[:upsert_fields] || []) |> Enum.filter(&(&1 in attributes_changing_anywhere))
 
-    fields_to_upsert =
-      upsert_fields --
-        (Keyword.keys(Enum.at(changesets, 0).atomics) -- keys)
+    fields_to_upsert = upsert_fields -- atomic_keys
 
-    no_op_upsert? = fields_to_upsert == []
+    no_op_upsert? = fields_to_upsert == [] and atomics == []
 
-    fields_to_upsert =
-      case fields_to_upsert do
-        [] ->
-          case Enum.filter(keys, &Ash.Resource.Info.attribute(resource, &1)) do
-            [] ->
-              # A calculation-only identity has no writable columns to re-assign on conflict;
-              # fall back to a no-op self-assignment on the primary key so `DO UPDATE` still
-              # locks and returns the conflicting row.
-              Ash.Resource.Info.primary_key(resource)
+    effective_fields =
+      if no_op_upsert? do
+        case Enum.filter(keys, &Ash.Resource.Info.attribute(resource, &1)) do
+          [] ->
+            # A calculation-only identity has no writable columns to re-assign on conflict;
+            # fall back to a no-op self-assignment on the primary key so `DO UPDATE` still
+            # locks and returns the conflicting row.
+            Ash.Resource.Info.primary_key(resource)
 
-            attr_keys ->
-              attr_keys
-          end
+          attr_keys ->
+            attr_keys
+        end
+      else
+        # Include fields with update_defaults (e.g. update_timestamp)
+        # even if they aren't in the changeset attributes or upsert_fields.
+        # These fields should always be refreshed when an upsert modifies fields.
+        # Can be disabled via touch_update_defaults?: false in the changeset
+        # context (either in [:private] or [:data_layer]) or via options map
+        touch_update_defaults? =
+          Map.get(options, :touch_update_defaults?, true) &&
+            Enum.at(changesets, 0).context[:private][:touch_update_defaults?] != false &&
+            Enum.at(changesets, 0).context[:data_layer][:touch_update_defaults?] != false
 
-        fields_to_upsert ->
-          # Include fields with update_defaults (e.g. update_timestamp)
-          # even if they aren't in the changeset attributes or upsert_fields.
-          # These fields should always be refreshed when an upsert modifies fields.
-          # Can be disabled via touch_update_defaults?: false in the changeset
-          # context (either in [:private] or [:data_layer]) or via options map
-          touch_update_defaults? =
-            Map.get(options, :touch_update_defaults?, true) &&
-              Enum.at(changesets, 0).context[:private][:touch_update_defaults?] != false &&
-              Enum.at(changesets, 0).context[:data_layer][:touch_update_defaults?] != false
+        if touch_update_defaults? do
+          update_default_fields =
+            update_defaults
+            |> Keyword.keys()
+            |> Enum.reject(&(&1 in fields_to_upsert or &1 in keys or &1 in atomic_keys))
 
-          if touch_update_defaults? do
-            update_default_fields =
-              update_defaults
-              |> Keyword.keys()
-              |> Enum.reject(&(&1 in fields_to_upsert or &1 in keys))
-
-            fields_to_upsert ++ update_default_fields
-          else
-            fields_to_upsert
-          end
+          fields_to_upsert ++ update_default_fields
+        else
+          fields_to_upsert
+        end
       end
 
-    fields_to_upsert
-    |> Enum.uniq()
-    |> Enum.map(fn upsert_field ->
+    {Enum.uniq(effective_fields), no_op_upsert?, upsert_fields, update_defaults}
+  end
+
+  # Updating a `manage_tenant` template attribute on conflict cannot observe the previous column
+  # value on PostgreSQL 14-17 to call `rename_tenant/3`, so it would orphan the existing tenant
+  # schema. Reject any upsert whose `DO UPDATE SET` fields or `atomics` include a template field.
+  defp modifies_managed_tenant_template?(resource, effective_fields, no_op_upsert?, atomics) do
+    if AshPostgres.DataLayer.Info.manage_tenant_update?(resource) && not no_op_upsert? do
+      resource
+      |> manage_tenant_template_fields()
+      |> Enum.any?(&(&1 in effective_fields or Keyword.has_key?(atomics, &1)))
+    else
+      false
+    end
+  end
+
+  defp build_upsert_set(resource, effective_fields, no_op_upsert?, upsert_fields, update_defaults) do
+    Enum.map(effective_fields, fn upsert_field ->
       # for safety, we check once more at the end that all values in
       # upsert_fields are names of attributes. This is because
       # below we use `identifier/1` to bring them into the query
@@ -4526,98 +4563,94 @@ defmodule AshPostgres.DataLayer do
 
   @impl true
   def upsert(resource, changeset, keys, identity) do
-    if AshPostgres.DataLayer.Info.manage_tenant_update?(resource) do
-      {:error, "Cannot currently upsert a resource that owns a tenant"}
-    else
-      keys = keys || Ash.Resource.Info.primary_key(resource)
+    keys = keys || Ash.Resource.Info.primary_key(resource)
 
-      touch_update_defaults? =
-        changeset.context[:private][:touch_update_defaults?] != false
+    touch_update_defaults? =
+      changeset.context[:private][:touch_update_defaults?] != false
 
-      update_defaults =
-        update_defaults(resource, Ash.Temporal.resolve_write_as_of(changeset.as_of))
+    update_defaults =
+      update_defaults(resource, Ash.Temporal.resolve_write_as_of(changeset.as_of))
 
-      explicitly_changing_attributes =
-        changeset.attributes
-        |> Map.keys()
-        |> then(fn attrs ->
-          if touch_update_defaults? do
-            Enum.concat(attrs, Keyword.keys(update_defaults))
-          else
-            attrs
-          end
-        end)
-        |> Kernel.--(Map.get(changeset, :defaults, []))
-        |> Kernel.--(keys)
+    explicitly_changing_attributes =
+      changeset.attributes
+      |> Map.keys()
+      |> then(fn attrs ->
+        if touch_update_defaults? do
+          Enum.concat(attrs, Keyword.keys(update_defaults))
+        else
+          attrs
+        end
+      end)
+      |> Kernel.--(Map.get(changeset, :defaults, []))
+      |> Kernel.--(keys)
 
-      upsert_fields =
-        changeset.context[:private][:upsert_fields] || explicitly_changing_attributes
+    upsert_fields =
+      changeset.context[:private][:upsert_fields] || explicitly_changing_attributes
 
-      case bulk_create(resource, [changeset], %{
-             single?: true,
-             upsert?: true,
-             tenant: changeset.tenant,
-             identity: identity,
-             upsert_keys: keys,
-             action_select: changeset.action_select,
-             upsert_fields: upsert_fields,
-             touch_update_defaults?: touch_update_defaults?,
-             return_records?: true
-           }) do
-        {:ok, []} ->
-          key_filters =
-            Enum.map(keys, fn key ->
-              value =
-                Ash.Changeset.get_attribute(changeset, key) || Map.get(changeset.params, key) ||
-                  Map.get(changeset.params, to_string(key))
+    case bulk_create(resource, [changeset], %{
+           single?: true,
+           upsert?: true,
+           tenant: changeset.tenant,
+           identity: identity,
+           upsert_keys: keys,
+           action_select: changeset.action_select,
+           upsert_fields: upsert_fields,
+           touch_update_defaults?: touch_update_defaults?,
+           return_records?: true
+         }) do
+      {:ok, []} ->
+        key_filters =
+          Enum.map(keys, fn key ->
+            value =
+              Ash.Changeset.get_attribute(changeset, key) || Map.get(changeset.params, key) ||
+                Map.get(changeset.params, to_string(key))
 
-              {key,
-               if is_nil(value) do
-                 [is_nil: true]
-               else
-                 value
-               end}
-            end)
+            {key,
+             if is_nil(value) do
+               [is_nil: true]
+             else
+               value
+             end}
+          end)
 
-          ash_query =
-            resource
-            |> Ash.Query.do_filter(and: [key_filters])
-            |> then(fn
-              query when is_nil(identity) or is_nil(identity.where) -> query
-              query -> Ash.Query.do_filter(query, identity.where)
-            end)
-            |> Ash.Query.set_tenant(changeset.tenant)
-            |> filter_by_attribute_tenant(changeset.tenant)
+        ash_query =
+          resource
+          |> Ash.Query.do_filter(and: [key_filters])
+          |> then(fn
+            query when is_nil(identity) or is_nil(identity.where) -> query
+            query -> Ash.Query.do_filter(query, identity.where)
+          end)
+          |> Ash.Query.set_tenant(changeset.tenant)
+          |> filter_by_attribute_tenant(changeset.tenant)
 
-          {:ok,
-           {:upsert_skipped, ash_query,
-            fn ->
-              with {:ok, ecto_query} <- Ash.Query.data_layer_query(ash_query),
-                   {:ok, results} <- run_query(ecto_query, resource) do
-                case results do
-                  [result] ->
-                    {:ok, Ash.Resource.put_metadata(result, :upsert_skipped, true)}
+        {:ok,
+         {:upsert_skipped, ash_query,
+          fn ->
+            with {:ok, ecto_query} <- Ash.Query.data_layer_query(ash_query),
+                 {:ok, results} <- run_query(ecto_query, resource) do
+              case results do
+                [result] ->
+                  {:ok, Ash.Resource.put_metadata(result, :upsert_skipped, true)}
 
-                  # e.g. an `all_tenants?` identity conflicting with another tenant's record
-                  [] ->
-                    {:error,
-                     Ash.Error.Changes.StaleRecord.exception(
-                       resource: resource,
-                       filter: changeset.filter
-                     )}
-                end
+                # e.g. an `all_tenants?` identity conflicting with another tenant's record
+                [] ->
+                  {:error,
+                   Ash.Error.Changes.StaleRecord.exception(
+                     resource: resource,
+                     filter: changeset.filter
+                   )}
               end
-            end}}
+            end
+          end}}
 
-        {:ok, [result]} ->
-          {:ok, result}
+      {:ok, [result]} ->
+        {:ok, result}
 
-        {:error, :no_rollback, error} ->
-          {:error, :no_rollback, error}
+      {:error, :no_rollback, error} ->
+        {:error, :no_rollback, error}
 
-        {:error, error} ->
-          {:error, error}
-      end
+      {:error, error} ->
+        {:error, error}
     end
   end
 
