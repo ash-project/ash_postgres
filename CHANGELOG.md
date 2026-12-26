@@ -11,6 +11,39 @@ See [Conventional Commits](https://www.conventionalcommits.org) for commit guide
 
 <!-- changelog -->
 
+## [v2.16.1](https://github.com/ash-project/ash_postgres/compare/v2.16.0...v2.16.1) (2026-12-26)
+
+
+
+
+### Bug Fixes:
+
+* make migrate_tenant idempotent and guard tenant template upserts (#948) by Aaron Paterson
+
+* default new timestamptz columns to now() in generated migrations (#944) by Chaz Watkins
+
+* order match_tenant? foreign keys after the tenant column and unique index (#949) by Marc Planelles
+
+* check merged AddAttribute requirements in streamline/2 (#947) by Aaron Paterson
+
+* zip full bulk upsert results and fix upsert key/no-op handling (#945) by Aaron Paterson
+
+* keep table column additions together in OperationDeps (#943) by Aaron Paterson
+
+* keep each alter table phase homogeneous by operation kind (#942) by Aaron Paterson
+
+* don't `update_many` a temporal resource with a MERGE (#938) by Zachary Hanham
+
+* don't ignore errors returned from `with_repo` by Zach Daniel
+
+* start the repo before listing tenants in ash_postgres.rollback (#936) by agustin2606
+
+* use dynamic repo instead of adapters module (#933) by andreas-sensapp
+
+* run temporal writes under the action timeout (#930) by palermo-git
+
+* compute datetime_add, ago and from_now on timestamptz in UTC with immutable SQL by Zach Daniel
+
 ## [v2.16.0](https://github.com/ash-project/ash_postgres/compare/v2.15.2...v2.16.0) (2026-11-16)
 
 
