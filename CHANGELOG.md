@@ -20,6 +20,8 @@ See [Conventional Commits](https://www.conventionalcommits.org) for commit guide
 
 * make migrate_tenant idempotent and guard tenant template upserts (#948) by Aaron Paterson
 
+* upserts that only change atomics on conflict now refresh update defaults like `updated_at` (#948) by Aaron Paterson
+
 * default new timestamptz columns to now() in generated migrations (#944) by Chaz Watkins
 
 * order match_tenant? foreign keys after the tenant column and unique index (#949) by Marc Planelles
