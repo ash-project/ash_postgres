@@ -994,6 +994,19 @@ defmodule AshPostgres.Test.MultitenancyTest do
                Exception.message(err) =~ "tenant template"
              end)
 
+      # `:replace_all` leaves out the conflict keys, so it doesn't touch the `:id` template field.
+      assert %Ash.BulkResult{status: :success, records: [%{name: "replace_all_ok"}]} =
+               Ash.bulk_create(
+                 [%{id: org1.id, name: "replace_all_ok"}],
+                 Org,
+                 :create,
+                 upsert?: true,
+                 upsert_fields: :replace_all,
+                 return_records?: true,
+                 return_errors?: true,
+                 authorize?: false
+               )
+
       # Updating non-template fields via :replace_all_except or default single-row upsert succeeds.
       assert %Ash.BulkResult{status: :success, records: [updated]} =
                Ash.bulk_create(
