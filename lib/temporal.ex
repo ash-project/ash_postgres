@@ -145,25 +145,8 @@ defmodule AshPostgres.Temporal do
     tname = quote_name(AshPostgres.DataLayer.Info.table(resource))
     qattr = quote_name(source_col(resource, attribute))
 
-    # The columns to write — every changeset attribute in the group except the temporal
-    # range, which we build from `as_of`.
-    insert_cols =
-      changesets
-      |> Enum.flat_map(fn cs -> Map.keys(Map.drop(cs.attributes, [attribute])) end)
-      |> Enum.uniq()
-
-    # On a match, set the configured `upsert_fields` (or all written columns), minus the
-    # keys and the range itself.
-    #
-    # A match opens a new version, so it always takes the `recorded_at` the write was
-    # stamped with, whether or not that is one of the `upsert_fields`.
-    set_fields =
-      (upsert_fields || insert_cols)
-      |> Enum.concat(List.wrap(Ash.Resource.Info.temporal_recorded_at(resource)))
-      |> Enum.uniq()
-      |> Enum.filter(&(&1 in insert_cols))
-      |> Kernel.--(upsert_keys)
-      |> Kernel.--([attribute])
+    {insert_cols, set_fields} =
+      upsert_set_fields(resource, changesets, upsert_keys, upsert_fields)
 
     qsrc = fn field -> quote_name(source_col(resource, field)) end
 
@@ -228,10 +211,10 @@ defmodule AshPostgres.Temporal do
 
     written =
       if has_update? do
-        ~s|SELECT #{Enum.map_join(columns, ", ", &~s|(upd."__new").#{&1}|)}, 'ok' AS "__status" | <>
-          "FROM upd UNION ALL SELECT #{Enum.join(columns, ", ")}, 'ok' FROM ins"
+        ~s|SELECT #{Enum.map_join(columns, ", ", &~s|(upd."__new").#{&1}|)}, 'updated' AS "__status" | <>
+          "FROM upd UNION ALL SELECT #{Enum.join(columns, ", ")}, 'inserted' FROM ins"
       else
-        ~s|SELECT #{Enum.join(columns, ", ")}, 'ok' AS "__status" FROM ins|
+        ~s|SELECT #{Enum.join(columns, ", ")}, 'inserted' AS "__status" FROM ins|
       end
 
     skipped_columns =
@@ -247,7 +230,13 @@ defmodule AshPostgres.Temporal do
         "UNION ALL SELECT #{Enum.map_join(columns, ", ", fn _ -> "NULL" end)}, 'conflict' " <>
         ~s|FROM "__conflict" WHERE conflict|
 
-    {columns, %{"ok" => written, "skipped" => skipped, "conflict" => conflict}} =
+    {columns,
+     %{
+       "inserted" => inserted,
+       "updated" => updated,
+       "skipped" => skipped,
+       "conflict" => conflict
+     }} =
       by_status(split!(repo, resource, sql, params, repo_opts))
 
     retry = fn retried ->
@@ -276,28 +265,66 @@ defmodule AshPostgres.Temporal do
 
       # Every other key was written, so run just the skipped ones again.
       skipped != [] ->
-        skipped_keys =
-          repo
-          |> load_rows(resource, columns, skipped)
-          |> MapSet.new(fn record -> Enum.map(upsert_keys, &Map.get(record, &1)) end)
+        skipped_records = load_rows(repo, resource, columns, skipped)
+        retried = filter_retried_changesets(resource, changesets, skipped_records, upsert_keys)
 
-        retried =
-          Enum.filter(changesets, fn changeset ->
-            Enum.map(upsert_keys, &Map.get(changeset.attributes, &1)) in skipped_keys
-          end)
-
-        records(repo, resource, columns, written, changesets, upsert_keys) ++
+        written_records(repo, resource, columns, inserted, updated, changesets, upsert_keys) ++
           retry.(retried)
 
       true ->
-        records(repo, resource, columns, written, changesets, upsert_keys)
+        written_records(repo, resource, columns, inserted, updated, changesets, upsert_keys)
     end
   end
 
-  defp records(repo, resource, columns, rows, changesets, upsert_keys) do
-    repo
-    |> load_rows(resource, columns, rows)
-    |> tag_bulk_refs(changesets, upsert_keys)
+  @doc false
+  def upsert_set_fields(resource, changesets, upsert_keys, upsert_fields \\ nil) do
+    attribute = Ash.Resource.Info.temporal_attribute(resource)
+
+    # The columns to write: every changeset attribute in the group except the temporal
+    # range, which we build from `as_of`.
+    insert_cols =
+      changesets
+      |> Enum.flat_map(fn cs -> Map.keys(Map.drop(cs.attributes, [attribute])) end)
+      |> Enum.uniq()
+
+    # On a match, set the configured `upsert_fields` (or all written columns), minus the
+    # keys and the range itself.
+    #
+    # A match opens a new version, so it always takes the `recorded_at` the write was
+    # stamped with, whether or not that is one of the `upsert_fields`.
+    set_fields =
+      (upsert_fields || insert_cols)
+      |> Enum.concat(List.wrap(Ash.Resource.Info.temporal_recorded_at(resource)))
+      |> Enum.uniq()
+      |> Enum.filter(&(&1 in insert_cols))
+      |> Kernel.--(upsert_keys)
+      |> Kernel.--([attribute])
+
+    {insert_cols, set_fields}
+  end
+
+  defp written_records(repo, resource, columns, inserted, updated, changesets, upsert_keys) do
+    include_action? =
+      repo.include_upsert_action?() && not AshPostgres.DataLayer.Info.view?(resource)
+
+    updated_records =
+      repo
+      |> load_rows(resource, columns, updated)
+      |> maybe_put_upsert_action(include_action?, :update)
+
+    inserted_records =
+      repo
+      |> load_rows(resource, columns, inserted)
+      |> maybe_put_upsert_action(include_action?, :insert)
+
+    (updated_records ++ inserted_records)
+    |> tag_bulk_refs(resource, changesets, upsert_keys)
+  end
+
+  defp maybe_put_upsert_action(records, false, _action), do: records
+
+  defp maybe_put_upsert_action(records, true, action) do
+    Enum.map(records, &Ash.Resource.put_metadata(&1, :upsert_action, action))
   end
 
   defp split!(repo, resource, sql, params, repo_opts) do
@@ -328,7 +355,12 @@ defmodule AshPostgres.Temporal do
     groups =
       rows
       |> Enum.group_by(&Enum.at(&1, index), &List.delete_at(&1, index))
-      |> then(&Map.merge(%{"ok" => [], "skipped" => [], "conflict" => []}, &1))
+      |> then(
+        &Map.merge(
+          %{"ok" => [], "inserted" => [], "updated" => [], "skipped" => [], "conflict" => []},
+          &1
+        )
+      )
 
     {List.delete_at(columns, index), groups}
   end
@@ -350,32 +382,82 @@ defmodule AshPostgres.Temporal do
     end
   end
 
+  @doc false
+  def filter_retried_changesets(resource, changesets, skipped_records, upsert_keys) do
+    key_types = upsert_key_types(resource, upsert_keys)
+
+    skipped_key_lists =
+      Enum.map(skipped_records, fn record -> Enum.map(upsert_keys, &Map.get(record, &1)) end)
+
+    Enum.filter(changesets, fn changeset ->
+      cs_vals = Enum.map(upsert_keys, &Map.get(changeset.attributes, &1))
+      Enum.any?(skipped_key_lists, &key_values_equal?(key_types, cs_vals, &1))
+    end)
+  end
+
   # Ash's bulk action correlates each returned record back to its changeset via
   # `__metadata__.bulk_action_ref`. Our `UNION` returns rows out of input order, so we
-  # re-attach the ref by matching each record's upsert-key values to its changeset.
+  # re-attach the ref by matching each record's upsert-key values to its changeset using
+  # Ash type equality (`CiString`, `Decimal` scale, calendar precision).
   # (No-op for the single-record `upsert/4` path, whose changeset has no bulk context.)
-  defp tag_bulk_refs(records, changesets, upsert_keys) do
-    ref_by_identity =
-      changesets
-      |> Enum.flat_map(fn changeset ->
+  @doc false
+  def tag_bulk_refs(records, resource, changesets, upsert_keys) do
+    ref_entries =
+      Enum.flat_map(changesets, fn changeset ->
         case get_in(changeset.context, [:bulk_create, :ref]) do
           nil -> []
           ref -> [{Enum.map(upsert_keys, &Map.get(changeset.attributes, &1)), ref}]
         end
       end)
-      |> Map.new()
 
-    if ref_by_identity == %{} do
+    if ref_entries == [] do
       records
     else
+      key_types = upsert_key_types(resource, upsert_keys)
+
       Enum.map(records, fn record ->
-        case Map.get(ref_by_identity, Enum.map(upsert_keys, &Map.get(record, &1))) do
+        rec_vals = Enum.map(upsert_keys, &Map.get(record, &1))
+
+        case Enum.find(ref_entries, fn {cs_vals, _ref} ->
+               key_values_equal?(key_types, cs_vals, rec_vals)
+             end) do
           nil -> record
-          ref -> Ash.Resource.put_metadata(record, :bulk_action_ref, ref)
+          {_cs_vals, ref} -> Ash.Resource.put_metadata(record, :bulk_action_ref, ref)
         end
       end)
     end
   end
+
+  defp upsert_key_types(resource, upsert_keys) do
+    Enum.map(upsert_keys, fn key ->
+      case Ash.Resource.Info.attribute(resource, key) do
+        %{type: type} -> type
+        _ -> nil
+      end
+    end)
+  end
+
+  defp key_values_equal?(key_types, left_vals, right_vals) do
+    key_types
+    |> Enum.zip(Enum.zip(left_vals, right_vals))
+    |> Enum.all?(fn {type, {left, right}} -> type_equal?(type, left, right) end)
+  end
+
+  defp type_equal?(_type, nil, nil), do: true
+  defp type_equal?(_type, nil, _), do: false
+  defp type_equal?(_type, _, nil), do: false
+  defp type_equal?(nil, left, right), do: left == right
+
+  defp type_equal?(type, left, right) do
+    Ash.Type.equal?(type, left, right) || calendar_equal?(left, right)
+  end
+
+  defp calendar_equal?(%struct{} = left, %struct{} = right)
+       when struct in [DateTime, NaiveDateTime, Time, Date] do
+    Comp.equal?(left, right)
+  end
+
+  defp calendar_equal?(_, _), do: false
 
   # `src(<cols>) AS (VALUES ...)` over the changesets, with its params numbered from
   # `first`. The first row carries `::type` casts so Postgres knows each column's type.
