@@ -36,6 +36,7 @@ defmodule AshPostgres.Upsert do
       quote_name: 1,
       quote_table: 2,
       db_column: 2,
+      column_type: 2,
       split_sql_keyword!: 2,
       read_trailing_alias: 1,
       load_returned_rows: 5
@@ -70,6 +71,167 @@ defmodule AshPostgres.Upsert do
       entries ->
         do_insert_all(repo, resource, entries, opts)
     end
+  end
+
+  @doc """
+  Finds the existing row that each input conflicts with, as `[{index, record}]`.
+
+  A conditional upsert (`DO UPDATE ... WHERE`) does not return the rows it skips, and `RETURNING`
+  cannot reference `EXCLUDED`, so when rows are skipped the statement alone does not say which
+  input produced which row. This matches the inputs to rows on the conflict key in PostgreSQL,
+  rather than comparing values in Elixir, whose notion of equality differs (`citext`, `numeric`
+  scale, collation-dependent functions in calculation identities, and so on).
+
+  `ON CONFLICT DO UPDATE` locks the conflicting row before evaluating its `WHERE`, so skipped rows
+  are locked too. Run in the same transaction as the upsert, this sees exactly the rows it saw.
+
+  Options:
+
+    * `:resource`, `:table`, `:prefix`, `:query_opts` - as in `insert_all/2`
+    * `:inputs` (required) - a list of `{index, attributes}`. As in `insert_all/2`, values may be
+      `Ecto.Query` structs.
+    * `:input_fields` (required) - the attributes that `:key_sql` and `:where` depend on
+    * `:key_sql` (required) - the SQL for each conflict key, in terms of unqualified columns
+    * `:nils_distinct?` - whether `NULL` keys never conflict. Defaults to `true`.
+    * `:where` - SQL predicates that restrict the unique index
+    * `:select` (required) - the fields to load
+  """
+  def find_conflicts(repo, opts) do
+    resource = Keyword.fetch!(opts, :resource)
+    table = Keyword.fetch!(opts, :table)
+    prefix = opts[:prefix] || repo.default_options(:insert_all)[:prefix]
+    quoted_table = quote_table(prefix, table)
+    # Attributes can share a column
+    sources = opts |> Keyword.fetch!(:select) |> Enum.map(&db_column(resource, &1)) |> Enum.uniq()
+    keys = opts |> Keyword.fetch!(:key_sql) |> Enum.with_index()
+
+    {inputs_sql, params} =
+      build_inputs(
+        repo,
+        resource,
+        quoted_table,
+        Keyword.fetch!(opts, :inputs),
+        Keyword.fetch!(opts, :input_fields)
+      )
+
+    key_columns = Enum.map(keys, fn {sql, index} -> [", (", sql, ") AS ", key_name(index)] end)
+
+    # An input that is outside of a partial index cannot conflict. If that depends on a column
+    # populated by the database it is unknown, so only rule out inputs known not to match.
+    {where, inputs_where} =
+      case Enum.reject(opts[:where] || [], &is_nil/1) do
+        [] ->
+          {[], []}
+
+        wheres ->
+          where = Enum.map_intersperse(wheres, " AND ", &["(", &1, ")"])
+          {[" WHERE ", where], [" WHERE (", where, ") IS NOT FALSE"]}
+      end
+
+    on =
+      Enum.map_intersperse(keys, " AND ", fn {_sql, index} ->
+        key = key_name(index)
+        equal = ["r.", key, " = i.", key]
+
+        # Not `IS NOT DISTINCT FROM`, which cannot use an index
+        if Keyword.get(opts, :nils_distinct?, true) do
+          equal
+        else
+          ["(", equal, " OR (r.", key, " IS NULL AND i.", key, " IS NULL))"]
+        end
+      end)
+
+    sql =
+      IO.iodata_to_binary([
+        "SELECT i.__ash_index",
+        Enum.map(sources, &[", r.", quote_name(&1)]),
+        " FROM (SELECT __ash_index",
+        key_columns,
+        " FROM (",
+        inputs_sql,
+        ") AS inputs",
+        inputs_where,
+        ") AS i JOIN (SELECT ",
+        Enum.map_intersperse(sources, ", ", &quote_name/1),
+        key_columns,
+        " FROM ",
+        quoted_table,
+        where,
+        ") AS r ON ",
+        on
+      ])
+
+    query_opts = Keyword.merge([source: table], opts[:query_opts] || [])
+    %{rows: rows} = repo.query!(sql, params, query_opts)
+
+    records =
+      load_returned_rows(
+        repo,
+        resource,
+        Enum.map(rows, &tl/1),
+        %{sources: sources, action: nil},
+        %{source: table, prefix: prefix}
+      )
+
+    rows |> Enum.map(&hd/1) |> Enum.zip(records)
+  end
+
+  defp key_name(index), do: "__ash_key_#{index}"
+
+  # `UNION ALL` with an empty select from the table itself gives every parameter the type and
+  # collation of the column it is compared with, so there are no casts to get wrong. Queries have
+  # types of their own, which could change the type of the whole column, so those are cast to the
+  # type of the attribute.
+  defp build_inputs(repo, resource, quoted_table, inputs, fields) do
+    dumper = resource.__schema__(:dump)
+    adapter = repo.__adapter__()
+
+    {rows_sql, {params, _counter}} =
+      Enum.map_reduce(inputs, {[], 0}, fn {index, attributes}, acc ->
+        {cells, acc} =
+          Enum.map_reduce(fields, acc, fn field, acc ->
+            case attributes do
+              %{^field => value} ->
+                {_source, type, _writable} = Map.fetch!(dumper, field)
+                value = cast_query(value, column_type(resource, field))
+                {sql, acc} = build_cell(repo, adapter, resource, field, type, value, acc)
+                {[", ", sql], acc}
+
+              %{} ->
+                {", NULL", acc}
+            end
+          end)
+
+        {[" UNION ALL SELECT ", Integer.to_string(index), cells], acc}
+      end)
+
+    header = Enum.map(fields, &[", ", quote_name(db_column(resource, &1))])
+
+    {[
+       "SELECT NULL::integer AS __ash_index",
+       header,
+       " FROM ",
+       quoted_table,
+       " WHERE false",
+       rows_sql
+     ], params |> Enum.reverse() |> Enum.concat()}
+  end
+
+  defp cast_query(%Ecto.Query{} = query, type) do
+    update_in(query.select.expr, &{:type, [], [&1, type]})
+  end
+
+  defp cast_query(value, _type), do: value
+
+  # Renders a value as SQL, accumulating its parameters as `build_values/3` describes.
+  defp build_cell(repo, _adapter, _resource, _field, _type, %Ecto.Query{} = query, acc) do
+    {params, counter} = acc
+    {sql, query_params} = repo.to_sql(:all, query, counter: counter)
+    {["(", sql, ")"], {[query_params | params], counter + length(query_params)}}
+  end
+
+  defp build_cell(_repo, adapter, resource, field, type, value, {params, counter}) do
+    {"$#{counter + 1}", {[[dump!(adapter, resource, field, type, value)] | params], counter + 1}}
   end
 
   defp do_insert_all(repo, resource, entries, opts) do
@@ -167,20 +329,10 @@ defmodule AshPostgres.Upsert do
     {rows_sql, {params, counter}} =
       Enum.map_reduce(entries, {[], 0}, fn entry, {params, counter} ->
         {cells, {params, counter}} =
-          Enum.map_reduce(columns, {params, counter}, fn {field, _source, type},
-                                                         {params, counter} ->
+          Enum.map_reduce(columns, {params, counter}, fn {field, _source, type}, acc ->
             case Map.fetch(entry, field) do
-              :error ->
-                {"DEFAULT", {params, counter}}
-
-              {:ok, %Ecto.Query{} = query} ->
-                {sql, query_params} = repo.to_sql(:all, query, counter: counter)
-
-                {["(", sql, ")"], {[query_params | params], counter + length(query_params)}}
-
-              {:ok, value} ->
-                {"$#{counter + 1}",
-                 {[[dump!(adapter, resource, field, type, value)] | params], counter + 1}}
+              :error -> {"DEFAULT", acc}
+              {:ok, value} -> build_cell(repo, adapter, resource, field, type, value, acc)
             end
           end)
 

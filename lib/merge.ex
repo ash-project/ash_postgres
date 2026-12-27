@@ -203,7 +203,8 @@ defmodule AshPostgres.Merge do
   # The Ecto type used to cast/dump a column of the source, resolved from the Ash field (which
   # may be an attribute, calculation, or aggregate). A configured `storage_type` wins; otherwise
   # the field's `{type, constraints}` are run through `parameterized_type/2` as elsewhere.
-  defp column_type(resource, field) do
+  @doc false
+  def column_type(resource, field) do
     AshPostgres.SqlImplementation.storage_type(resource, field) ||
       case field_type_and_constraints(resource, field) do
         {type, constraints} ->

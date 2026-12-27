@@ -72,6 +72,73 @@ defmodule AshPostgres.Test.TenantScopedUpsertTest do
     end
   end
 
+  defmodule AllTenantsRecord do
+    use Ash.Resource,
+      domain: Domain,
+      data_layer: AshPostgres.DataLayer
+
+    postgres do
+      table("all_tenants_upsert_records")
+      repo(AshPostgres.TestRepo)
+    end
+
+    attributes do
+      uuid_primary_key(:id)
+      attribute(:org_id, :uuid, public?: true, allow_nil?: false)
+      attribute(:name, :string, public?: true, allow_nil?: false)
+      attribute(:status, :string, public?: true)
+    end
+
+    identities do
+      identity(:unique_name, [:name], all_tenants?: true)
+    end
+
+    multitenancy do
+      strategy(:attribute)
+      attribute(:org_id)
+    end
+
+    actions do
+      defaults([:read])
+
+      create :import do
+        accept([:name, :status])
+        upsert?(true)
+        upsert_identity(:unique_name)
+        upsert_fields([:status])
+      end
+    end
+  end
+
+  test "conditional bulk upsert does not return another tenant's skipped row" do
+    AshPostgres.TestRepo.query!(
+      "CREATE TABLE all_tenants_upsert_records (id uuid PRIMARY KEY, org_id uuid NOT NULL, name text NOT NULL UNIQUE, status text)"
+    )
+
+    [org1, org2] = [Ash.UUID.generate(), Ash.UUID.generate()]
+
+    Ash.bulk_create!([%{name: "theirs", status: "done"}], AllTenantsRecord, :import, tenant: org1)
+    Ash.bulk_create!([%{name: "ours", status: "done"}], AllTenantsRecord, :import, tenant: org2)
+
+    %{records: records} =
+      Ash.bulk_create!(
+        [
+          %{name: "theirs", status: "done"},
+          %{name: "ours", status: "done"},
+          %{name: "new", status: "done"}
+        ],
+        AllTenantsRecord,
+        :import,
+        tenant: org2,
+        upsert_condition: Ash.Expr.expr(status != upsert_conflict(:status)),
+        return_records?: true,
+        return_skipped_upsert?: true,
+        sorted?: true
+      )
+
+    assert Enum.map(records, &{&1.name, &1.org_id}) == [{"ours", org2}, {"new", org2}]
+  end
+
   test "upsert respects all_tenants?: false on the identity without a tenant set" do
     org1 = Ash.UUID.generate()
     org2 = Ash.UUID.generate()
