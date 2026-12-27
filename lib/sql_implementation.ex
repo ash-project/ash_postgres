@@ -532,6 +532,51 @@ defmodule AshPostgres.SqlImplementation do
     end
   end
 
+  # `AshSql` computes the start of a day as a naive UTC timestamp. Two things then depend
+  # on the session's `TimeZone` when timestamptz is involved, and are done in UTC here:
+  #
+  # - `start_of_day/1` of a timestamptz value, as `date_trunc('day', timestamptz)`
+  #   truncates to the session's midnight
+  # - returning a timestamptz, as casting the naive timestamp reads it as session time
+  def expr(
+        query,
+        %Ash.Query.Function.StartOfDay{
+          arguments: [value | time_zone],
+          embedded?: pred_embedded?
+        } = start_of_day,
+        bindings,
+        embedded?,
+        acc,
+        type
+      ) do
+    embedded? = pred_embedded? || embedded?
+    returns_timestamptz? = not is_nil(timestamptz_type(type))
+    value_type = if time_zone == [], do: timestamptz_type(value)
+
+    cond do
+      value_type ->
+        {value, acc} =
+          AshSql.Expr.dynamic_expr(query, value, bindings, embedded?, value_type, acc)
+
+        start =
+          Ecto.Query.dynamic(
+            fragment("date_trunc('day', timezone('UTC', ?::timestamptz))", ^value)
+          )
+
+        {:ok, if(returns_timestamptz?, do: utc_to_timestamptz(start), else: start), acc}
+
+      returns_timestamptz? ->
+        # Without an expected type, this is left to `AshSql`
+        {start, acc} =
+          AshSql.Expr.dynamic_expr(query, start_of_day, bindings, embedded?, nil, acc)
+
+        {:ok, utc_to_timestamptz(start), acc}
+
+      true ->
+        :error
+    end
+  end
+
   def expr(
         _query,
         _expr,
@@ -563,6 +608,13 @@ defmodule AshPostgres.SqlImplementation do
     Ecto.Query.dynamic(
       fragment("timezone('UTC', timezone('UTC', ?::timestamptz) + ?)", ^datetime, ^duration)
     )
+  end
+
+  # Literals are already instants
+  defp utc_to_timestamptz(%DateTime{} = datetime), do: datetime
+
+  defp utc_to_timestamptz(naive) do
+    Ecto.Query.dynamic(fragment("timezone('UTC', ?::timestamp)", ^naive))
   end
 
   defp one(interval) when is_binary(interval), do: one(String.to_existing_atom(interval))
