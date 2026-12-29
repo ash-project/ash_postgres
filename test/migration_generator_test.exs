@@ -872,6 +872,59 @@ defmodule AshPostgres.MigrationGeneratorTest do
 
       assert file =~ ~S<create index(:posts, [:title], concurrently: true)>
     end
+
+    test "removing the index allows rollback to recreate it concurrently", %{
+      snapshot_path: snapshot_path,
+      migration_path: migration_path
+    } do
+      defposts do
+        attributes do
+          uuid_primary_key(:id)
+          attribute(:title, :string, public?: true)
+        end
+      end
+
+      defdomain([Post])
+      removal_path = Path.join(migration_path, "removal")
+      generate_post_migration(Domain, snapshot_path, removal_path)
+
+      [up, down] =
+        removal_path |> read_resource_migration!() |> String.split("def down", parts: 2)
+
+      assert up =~ "drop_if_exists index(:posts, [:title])"
+      assert down =~ "create index(:posts, [:title], concurrently: true)"
+      assert up =~ "@disable_ddl_transaction true"
+      assert up =~ "@disable_migration_lock true"
+    end
+
+    test "drops the index before removing its column in a separate transaction",
+         %{snapshot_path: snapshot_path, migration_path: migration_path} do
+      defposts do
+        attributes do
+          uuid_primary_key(:id)
+        end
+      end
+
+      defdomain([Post])
+      send(self(), {:mix_shell_input, :yes?, true})
+      removal_path = Path.join(migration_path, "removal")
+      generate_post_migration(Domain, snapshot_path, removal_path)
+
+      assert [index_migration, column_migration] =
+               removal_path
+               |> Path.join("**/*_migrate_resources*.exs")
+               |> Path.wildcard()
+               |> Enum.sort()
+               |> Enum.map(&File.read!/1)
+
+      assert index_migration =~ "drop_if_exists index(:posts, [:title])"
+      assert index_migration =~ "@disable_ddl_transaction true"
+      assert index_migration =~ "@disable_migration_lock true"
+      assert column_migration =~ "remove :title"
+      assert column_migration =~ "add :title, :text"
+      refute column_migration =~ "@disable_ddl_transaction"
+      refute column_migration =~ "@disable_migration_lock"
+    end
   end
 
   describe "custom_indexes with `concurrently: true` and an explicit name" do
