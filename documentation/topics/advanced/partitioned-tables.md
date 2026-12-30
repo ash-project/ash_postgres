@@ -18,6 +18,8 @@ For more information on PostgreSQL partitioning, see the [PostgreSQL partitionin
 
 To create a partitioned table in AshPostgres, you'll use the `create_table_options` DSL option to specify the partitioning strategy. This option passes configuration directly to Ecto's `create table/2` function.
 
+The primary key of a partitioned table must include the partition column, so the examples below add `primary_key?: true` to it. PostgreSQL rejects the table otherwise.
+
 ### Range Partitioning Example
 
 Here's an example of setting up a range-partitioned table by date:
@@ -32,7 +34,7 @@ defmodule MyApp.SensorReading do
     uuid_primary_key :id
     attribute :sensor_id, :integer
     attribute :reading_value, :float
-    create_timestamp :inserted_at
+    create_timestamp :inserted_at, primary_key?: true
   end
 
   postgres do
@@ -71,7 +73,7 @@ defmodule MyApp.Order do
   attributes do
     uuid_primary_key :id
     attribute :order_number, :string
-    attribute :region, :string
+    attribute :region, :string, primary_key?: true, allow_nil?: false
     attribute :total, :decimal
     create_timestamp :inserted_at
   end
@@ -101,7 +103,7 @@ end
 
 ### Hash Partitioning Example
 
-Here's an example of hash partitioning:
+Here's an example of hash partitioning. A hash-partitioned table can't have a default partition, so create one partition for each remainder:
 
 ```elixir
 defmodule MyApp.LogEntry do
@@ -111,7 +113,7 @@ defmodule MyApp.LogEntry do
 
   attributes do
     uuid_primary_key :id
-    attribute :user_id, :integer
+    attribute :user_id, :integer, primary_key?: true, allow_nil?: false
     attribute :message, :string
     create_timestamp :inserted_at
   end
@@ -123,15 +125,25 @@ defmodule MyApp.LogEntry do
     # Configure the table as a hash-partitioned table
     create_table_options "PARTITION BY HASH (user_id)"
 
-    # Create a default partition
+    # Create all the partitions
     custom_statements do
-      statement :default_partition do
+      statement :partition_0 do
         up """
-        CREATE TABLE IF NOT EXISTS log_entries_default
-        PARTITION OF log_entries DEFAULT;
+        CREATE TABLE IF NOT EXISTS log_entries_0
+        PARTITION OF log_entries FOR VALUES WITH (MODULUS 2, REMAINDER 0);
         """
         down """
-        DROP TABLE IF EXISTS log_entries_default;
+        DROP TABLE IF EXISTS log_entries_0;
+        """
+      end
+
+      statement :partition_1 do
+        up """
+        CREATE TABLE IF NOT EXISTS log_entries_1
+        PARTITION OF log_entries FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+        """
+        down """
+        DROP TABLE IF EXISTS log_entries_1;
         """
       end
     end
