@@ -695,23 +695,10 @@ defmodule AshPostgres.MigrationGenerator do
     operations
     |> split_into_migrations()
     |> Enum.with_index()
-    |> Enum.map(fn {operations, split_index} ->
-      run_without_transaction? =
-        Enum.any?(operations, fn
-          %Operation.AddCustomIndex{index: %{concurrently: true}} ->
-            true
-
-          %Operation.AddUniqueIndex{concurrently: true} ->
-            true
-
-          _ ->
-            false
-        end)
-
-      operations
-      |> organize_operations()
+    |> Enum.map(fn {[first | _] = phases, split_index} ->
+      phases
       |> build_up_and_down()
-      |> migration(repo, opts, tenant?, run_without_transaction?, split_index)
+      |> migration(repo, opts, tenant?, run_without_transaction?(first), split_index)
     end)
   end
 
@@ -887,16 +874,7 @@ defmodule AshPostgres.MigrationGenerator do
 
   defp split_into_migrations(operations) do
     operations
-    |> Enum.split_with(fn
-      %Operation.AddCustomIndex{index: %{concurrently: true}} ->
-        true
-
-      %Operation.AddUniqueIndex{concurrently: true} ->
-        true
-
-      _ ->
-        false
-    end)
+    |> Enum.split_with(&adds_concurrent_index?/1)
     |> case do
       {[], ops} ->
         [ops]
@@ -923,8 +901,21 @@ defmodule AshPostgres.MigrationGenerator do
           [regular_ops, concurrent_indexes, deferred_fk_ops]
         end
     end
-    |> Enum.reject(&Enum.empty?/1)
+    |> Enum.flat_map(fn group ->
+      group
+      |> organize_operations()
+      |> Enum.chunk_by(&run_without_transaction?/1)
+    end)
   end
+
+  defp adds_concurrent_index?(%Operation.AddCustomIndex{index: %{concurrently: true}}), do: true
+  defp adds_concurrent_index?(%Operation.AddUniqueIndex{concurrently: true}), do: true
+  defp adds_concurrent_index?(_), do: false
+
+  defp run_without_transaction?(%Operation.RemoveCustomIndex{index: %{concurrently: true}}),
+    do: true
+
+  defp run_without_transaction?(operation), do: adds_concurrent_index?(operation)
 
   defp references_concurrent_unique_column?(
          %Operation.AlterAttribute{
