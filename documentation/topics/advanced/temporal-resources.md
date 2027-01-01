@@ -34,6 +34,46 @@ end
 
 Forget either one, and your temporal resource won't compile. The error tells you which.
 
+## Tracking corrections with a knowledge period
+
+With a version of Ash that provides `knowledge_attribute`, add
+`knowledge_attribute :known_at` to the temporal section. On a new table
+the migration generator creates a GiST exclusion for each logical key,
+including identities. For an integer id the constraint is equivalent to
+
+```sql
+EXCLUDE USING gist (id WITH =, valid_at WITH &&, known_at WITH &&)
+```
+
+The two periods are half-open `tstzrange` columns. Revisions may overlap
+on either axis alone. A correction closes the original row's knowledge
+period and inserts the corrected slice plus any untouched portions.
+A destroy inserts only the untouched portions. Use create, update and
+destroy, as the single-period upsert algorithm cannot preserve both axes.
+
+Pass `as_of: [valid: valid, known: known]` to read a past belief or to
+replay a known event. The write cutoff defaults to the database clock
+after locking. Use increasing knowledge instants for overlapping edits.
+When replaying a series, serialize events in knowledge order. Record
+writes lock the logical key even when a valid interval is currently
+empty. Writes without a concrete key take a coarser resource lock.
+
+A PostgreSQL `PERIOD` foreign key cannot enforce coverage on both axes.
+The generator omits such references for bitemporal relationships.
+Check coverage in the application at both coordinates and load actors
+and relationships using the same pair.
+
+### Existing tables
+
+For a read-only mapping over existing timestamp endpoints, expose
+`tstzrange(valid_from, valid_to, '[)') AS valid_at` and
+`tstzrange(known_from, known_to, '[)') AS known_at` through a view or
+stored generated columns. A null upper bound is unbounded. For writes
+use ordinary writable ranges and a reviewed migration that replaces
+single-axis constraints and checks historical data. PostgreSQL timestamp
+ranges have microsecond precision. Keep integer nanosecond endpoints when
+sub-microsecond differences matter.
+
 ## What ends up in your database
 
 Run `mix ash_postgres.generate_migrations` and you get:

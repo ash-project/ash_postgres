@@ -731,7 +731,7 @@ defmodule AshPostgres.DataLayer do
   def can?(resource, {:atomic, :create}),
     do: not AshPostgres.DataLayer.Info.repo(resource, :mutate).disable_atomic_actions?()
 
-  def can?(_, :upsert), do: true
+  def can?(resource, :upsert), do: is_nil(AshPostgres.Temporal.knowledge_attribute(resource))
   def can?(_, :changeset_filter), do: true
 
   def can?(resource, {:join, other_resource}) do
@@ -782,6 +782,7 @@ defmodule AshPostgres.DataLayer do
   def can?(_, :offset), do: true
   def can?(_, :multitenancy), do: true
   def can?(_, :temporal), do: true
+  def can?(_, :bitemporal), do: true
 
   def can?(_, {:filter_relationship, %{manual: {module, _}}}) do
     Spark.implements_behaviour?(module, AshPostgres.ManualRelationship)
@@ -1034,6 +1035,46 @@ defmodule AshPostgres.DataLayer do
 
   @impl true
   def set_as_of(resource, query, as_of) do
+    if known = AshPostgres.Temporal.knowledge_attribute(resource) do
+      {v, k} =
+        case as_of do
+          [valid: v, known: k] ->
+            {v, k}
+
+          v ->
+            {Ash.Temporal.resolve_read_as_of(v),
+             get_in(Map.get(query, :__ash_bindings__, %{}), [:context, :knowledge_as_of]) ||
+               DateTime.utc_now()}
+        end
+
+      query =
+        query
+        |> filter_period(Ash.Resource.Info.temporal_attribute(resource), v)
+        |> filter_period(known, k)
+
+      {:ok, Map.put(query, :__as_of__, valid: v, known: k)}
+    else
+      set_valid_as_of(resource, query, as_of)
+    end
+  end
+
+  defp filter_period(query, attr, %Ash.Range{lower: lower, upper: upper}) do
+    from(row in query,
+      where:
+        fragment(
+          "? && tstzrange(?::timestamptz, ?::timestamptz)",
+          field(row, ^attr),
+          ^lower,
+          ^upper
+        )
+    )
+  end
+
+  defp filter_period(query, attr, instant) do
+    from(row in query, where: fragment("? @> ?::timestamptz", field(row, ^attr), ^instant))
+  end
+
+  defp set_valid_as_of(resource, query, as_of) do
     # Point-in-time ("as of") reads against an application-period table are a
     # range containment predicate: `valid_at @> $as_of`. Postgres has no native
     # AS OF / system-versioning, so this is the idiomatic mechanism, and the
@@ -2003,7 +2044,8 @@ defmodule AshPostgres.DataLayer do
                       Map.delete(query, :__ash_bindings__),
                       resource,
                       temporal_portion(query, changeset),
-                      repo_opts
+                      repo_opts,
+                      changeset
                     )
                   else
                     repo.update_all(
@@ -2024,8 +2066,14 @@ defmodule AshPostgres.DataLayer do
                   # the slice rather than the pre-split range.
                   temporal_attrs =
                     case Ash.Resource.Info.temporal_attribute(resource) do
-                      nil -> []
-                      attribute -> [attribute]
+                      nil ->
+                        []
+
+                      attribute ->
+                        Enum.reject(
+                          [attribute, AshPostgres.Temporal.knowledge_attribute(resource)],
+                          &is_nil/1
+                        )
                     end
 
                   modifying =
@@ -2544,7 +2592,8 @@ defmodule AshPostgres.DataLayer do
                   query,
                   resource,
                   temporal_portion(query, changeset),
-                  repo_opts
+                  repo_opts,
+                  changeset
                 )
               else
                 repo.delete_all(
@@ -2624,6 +2673,10 @@ defmodule AshPostgres.DataLayer do
 
   @impl true
   def bulk_create(resource, stream, options) do
+    if options[:upsert?] && AshPostgres.Temporal.knowledge_attribute(resource) do
+      raise ArgumentError, "Use create or update on a bitemporal resource"
+    end
+
     if options[:upsert?] && Ash.Resource.Info.temporal?(resource) do
       # Temporal upsert (single or bulk): one atomic split-or-insert CTE
       # per `as_of` (see `AshPostgres.Temporal.upsert_all/6`).
@@ -2817,7 +2870,14 @@ defmodule AshPostgres.DataLayer do
           )
         end)
       else
-        repo.insert_all(source, ecto_changesets, opts)
+        AshPostgres.Temporal.insert_versions(
+          repo,
+          resource,
+          source,
+          changesets,
+          ecto_changesets,
+          opts
+        )
       end
     end
 
@@ -5013,14 +5073,19 @@ defmodule AshPostgres.DataLayer do
         # alone matches every period of the id), and `update_query` splits it via
         # splitting it at as_of. Scope to that period with `valid_at @> as_of`.
         if Ash.Resource.Info.temporal?(resource) do
-          {:ok, query} =
-            set_as_of(
-              resource,
-              query,
-              Ash.Temporal.resolve_write_as_of(temporal_portion(query, changeset))
-            )
+          portion = temporal_portion(query, changeset)
 
-          query
+          cond do
+            AshPostgres.Temporal.knowledge_attribute(resource) && is_struct(portion, Ash.Range) ->
+              query
+
+            AshPostgres.Temporal.knowledge_attribute(resource) ->
+              filter_period(query, Ash.Resource.Info.temporal_attribute(resource), portion)
+
+            true ->
+              {:ok, query} = set_as_of(resource, query, Ash.Temporal.resolve_write_as_of(portion))
+              query
+          end
         else
           query
         end
@@ -5152,8 +5217,16 @@ defmodule AshPostgres.DataLayer do
                       query
 
                     instant ->
-                      {:ok, query} = set_as_of(resource, query, instant)
-                      query
+                      if AshPostgres.Temporal.knowledge_attribute(resource) do
+                        filter_period(
+                          query,
+                          Ash.Resource.Info.temporal_attribute(resource),
+                          instant
+                        )
+                      else
+                        {:ok, query} = set_as_of(resource, query, instant)
+                        query
+                      end
                   end
 
                 AshPostgres.Temporal.delete_all(
@@ -5161,7 +5234,8 @@ defmodule AshPostgres.DataLayer do
                   query,
                   resource,
                   portion,
-                  repo_opts
+                  repo_opts,
+                  changeset
                 )
               else
                 repo.delete_all(

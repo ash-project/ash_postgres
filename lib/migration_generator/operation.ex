@@ -1171,7 +1171,12 @@ defmodule AshPostgres.MigrationGenerator.Operation do
               if to_string(key) in citext_keys,
                 do: "(lower(#{key}::text)) WITH =",
                 else: "#{key} WITH ="
-            end) <> ", #{period} WITH &&"
+            end) <>
+              ", #{period} WITH &&" <>
+              if(op.temporal[:knowledge_attribute],
+                do: ", #{op.temporal.knowledge_attribute} WITH &&",
+                else: ""
+              )
 
           where_sql = if predicate, do: " WHERE (#{predicate})", else: ""
 
@@ -1424,16 +1429,21 @@ defmodule AshPostgres.MigrationGenerator.Operation do
       temporal? =
         match?(%{strategy: :context, attribute: attribute} when is_binary(attribute), op.temporal)
 
+      key_clause =
+        if temporal? && op.temporal[:knowledge_attribute],
+          do: "CONSTRAINT \\\"#{table}_pkey\\\" EXCLUDE USING gist",
+          else: "PRIMARY KEY"
+
       alter_for = fn key_string ->
         cond do
           multitenancy.strategy == :context ->
-            "execute(\"ALTER TABLE \\\"\#{prefix()}\\\".\\\"#{table}\\\" ADD PRIMARY KEY (#{key_string})\")"
+            "execute(\"ALTER TABLE \\\"\#{prefix()}\\\".\\\"#{table}\\\" ADD #{key_clause} (#{key_string})\")"
 
           schema ->
-            "execute(\"ALTER TABLE \\\"#{schema}\\\".\\\"#{table}\\\" ADD PRIMARY KEY (#{key_string})\")"
+            "execute(\"ALTER TABLE \\\"#{schema}\\\".\\\"#{table}\\\" ADD #{key_clause} (#{key_string})\")"
 
           true ->
-            "execute(\"ALTER TABLE \\\"#{table}\\\" ADD PRIMARY KEY (#{key_string})\")"
+            "execute(\"ALTER TABLE \\\"#{table}\\\" ADD #{key_clause} (#{key_string})\")"
         end
       end
 
@@ -1445,7 +1455,14 @@ defmodule AshPostgres.MigrationGenerator.Operation do
         # GiST exclusion constraint requiring `btree_gist` — enforced via
         # `installed_extensions`, see VerifyTemporal). Needs PG18+, which VerifyTemporal
         # requires of the repo's `min_pg_version/0`.
-        alter_for.(plain_keys <> ", #{op.temporal.attribute} WITHOUT OVERLAPS") <> "\n"
+        if known = op.temporal[:knowledge_attribute] do
+          equalities = Enum.map_join(keys, ", ", &"#{&1} WITH =")
+          periods = "#{op.temporal.attribute} WITH &&, #{known} WITH &&"
+
+          alter_for.("#{equalities}, #{periods}")
+        else
+          alter_for.(plain_keys <> ", #{op.temporal.attribute} WITHOUT OVERLAPS") <> "\n"
+        end
       else
         alter_for.(plain_keys) <> "\n"
       end

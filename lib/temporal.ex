@@ -438,16 +438,122 @@ defmodule AshPostgres.Temporal do
   defp portion(instant), do: %Ash.Range{lower: instant, upper: nil, bounds: :"[)"}
 
   @doc "Run a temporal UPDATE over `as_of`'s portion. Returns `{count, loaded_records | nil}`."
-  def update_all(repo, query, resource, as_of, repo_opts \\ []) do
-    run(repo, :update_all, query, resource, as_of, repo_opts)
+  def update_all(repo, query, resource, as_of, repo_opts \\ [], changeset \\ nil) do
+    run(repo, :update_all, query, resource, as_of, repo_opts, changeset)
   end
 
   @doc "Run a temporal DELETE over `as_of`'s portion. Returns `{count, loaded_records | nil}`."
-  def delete_all(repo, query, resource, as_of, repo_opts \\ []) do
-    run(repo, :delete_all, query, resource, as_of, repo_opts)
+  def delete_all(repo, query, resource, as_of, repo_opts \\ [], changeset \\ nil) do
+    run(repo, :delete_all, query, resource, as_of, repo_opts, changeset)
   end
 
-  defp run(repo, kind, query, resource, as_of, repo_opts) do
+  @doc false
+  def knowledge_attribute(resource) do
+    Spark.Dsl.Extension.get_opt(resource, [:temporal], :knowledge_attribute, nil)
+  end
+
+  @doc false
+  def insert_versions(repo, resource, source, changesets, rows, opts) do
+    if knowledge = knowledge_attribute(resource) do
+      transaction(repo, opts, fn ->
+        table = quote_table(opts[:prefix], AshPostgres.DataLayer.Info.table(resource))
+        keys = Ash.Resource.Info.primary_key(resource)
+        ids = Enum.map(rows, &Map.take(&1, keys))
+        lock_versions(repo, table, ids, keys)
+
+        rows =
+          Enum.zip_with(rows, changesets, fn row, cs ->
+            k = knowledge_time(repo, cs, resource, Map.take(row, keys), opts)
+            Map.put(row, knowledge, %Ash.Range{lower: k})
+          end)
+
+        repo.insert_all(source, rows, opts)
+      end)
+    else
+      repo.insert_all(source, rows, opts)
+    end
+  end
+
+  # Lock a logical record even when no current interval intersects the edit.
+  # Set-based writes without concrete keys take the exclusive resource lock.
+  defp lock_versions(repo, table, ids, keys) do
+    ids = Enum.map(ids, fn id -> Enum.map(keys, &Map.get(id, &1)) end)
+
+    if Enum.any?(ids, &(nil in &1)) do
+      repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [table])
+    else
+      repo.query!("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))", [table])
+
+      ids
+      |> Enum.uniq()
+      |> Enum.sort()
+      |> Enum.each(fn id ->
+        repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1,1))", [
+          table <> inspect(id, limit: :infinity)
+        ])
+      end)
+    end
+  end
+
+  defp knowledge_time(repo, changeset, resource, id, opts) do
+    import Ecto.Query, only: [from: 2]
+    context = if changeset, do: changeset.context, else: %{}
+    supplied = context[:knowledge_as_of] || context[:shared][:knowledge_as_of]
+    cutoff = supplied || hd(hd(repo.query!("SELECT clock_timestamp()").rows))
+
+    if map_size(id) == length(Ash.Resource.Info.primary_key(resource)) and
+         not Enum.any?(Map.values(id), &is_nil/1) do
+      attr = knowledge_attribute(resource)
+      filter = Map.to_list(id)
+      # Include upper bounds so that a withdrawal still advances the clock.
+      query =
+        from(row in resource,
+          where: ^filter,
+          select:
+            max(fragment("greatest(lower(?), upper(?))", field(row, ^attr), field(row, ^attr)))
+        )
+
+      latest = repo.one(query, Keyword.take(opts, [:prefix, :timeout]))
+
+      if latest && DateTime.before?(cutoff, latest) do
+        raise ArgumentError, "Knowledge time cannot precede a previous revision"
+      end
+    end
+
+    cutoff
+  end
+
+  defp run(repo, kind, query, resource, as_of, opts, changeset) do
+    if knowledge_attribute(resource) do
+      transaction(repo, opts, fn ->
+        table =
+          quote_table(opts[:prefix] || query.prefix, AshPostgres.DataLayer.Info.table(resource))
+
+        keys = Ash.Resource.Info.primary_key(resource)
+
+        id =
+          if changeset && is_struct(changeset.data, resource),
+            do: Map.take(changeset.data, keys),
+            else: %{}
+
+        lock_versions(repo, table, [id], keys)
+
+        run_portion(
+          repo,
+          kind,
+          query,
+          resource,
+          as_of,
+          opts,
+          knowledge_time(repo, changeset, resource, id, opts)
+        )
+      end)
+    else
+      run_portion(repo, kind, query, resource, as_of, opts, nil)
+    end
+  end
+
+  defp run_portion(repo, kind, query, resource, as_of, repo_opts, knowledge) do
     query = Map.delete(query, :__ash_bindings__)
     prefix = repo_opts[:prefix]
 
@@ -459,11 +565,12 @@ defmodule AshPostgres.Temporal do
 
     # Render with the portion's bounds reserved as $1 (and $2 when it has an upper).
     counter = if upper, do: 2, else: 1
-    {sql, params} = repo.to_sql(kind, query, counter: counter)
+    {sql, params} = repo.to_sql(kind, query, counter: counter + if(knowledge, do: 1, else: 0))
 
     range = "tstzrange($1::timestamptz, #{if upper, do: "$2::timestamptz", else: "NULL"})"
-    sql = split_portion(sql, kind, resource, range, returning?)
-    bounds = if upper, do: [lower, upper], else: [lower]
+    cutoff = if knowledge, do: "$#{counter + 1}::timestamptz"
+    sql = split_portion(sql, kind, resource, range, returning?, cutoff)
+    bounds = if(upper, do: [lower, upper], else: [lower]) ++ List.wrap(knowledge)
     result = write(repo, resource, sql, bounds ++ params, repo_opts)
 
     if returning? do
@@ -474,7 +581,7 @@ defmodule AshPostgres.Temporal do
   end
 
   # Rewrites Ecto's `UPDATE`/`DELETE` into the split described in the moduledoc.
-  defp split_portion(sql, kind, resource, range, returning?) do
+  defp split_portion(sql, kind, resource, range, returning?, cutoff) do
     [_, qtable, alias_token] =
       Regex.run(~r/^(?:UPDATE|DELETE FROM) ((?:"[^"]+"\.)?"[^"]+") AS (\w+) /, sql)
 
@@ -503,6 +610,10 @@ defmodule AshPostgres.Temporal do
       end
 
     overlaps = "(#{period} && #{range})"
+    knowledge = if cutoff, do: quote_name(source_col(resource, knowledge_attribute(resource)))
+
+    overlaps =
+      if cutoff, do: overlaps <> " AND upper_inf(#{alias_token}.#{knowledge})", else: overlaps
 
     dml =
       case find_top_level(dml, " WHERE ") do
@@ -541,8 +652,6 @@ defmodule AshPostgres.Temporal do
         {returned, period_col}
       end
 
-    returning = Enum.join(List.wrap(returned) ++ [~s|old AS "__old"|], ", ")
-
     select =
       if returning? do
         # A range can carve several versions of one record; the write returns the first.
@@ -561,10 +670,97 @@ defmodule AshPostgres.Temporal do
           ~s|AS "__status" FROM "__fpo"|
       end
 
-    "WITH " <>
-      gate_ctes(matched, alias_token) <>
-      ~s|"__fpo" AS (#{dml} AND NOT (SELECT conflict FROM "__conflict") RETURNING #{returning}), | <>
-      leftovers_cte(resource, qtable, ~s|"__fpo"|, range) <> " " <> select
+    gate = "WITH " <> gate_ctes(matched, alias_token)
+
+    if cutoff do
+      gate <>
+        version_ctes(resource, kind, qtable, alias_token, dml, range, knowledge, cutoff, returned) <>
+        " " <> select
+    else
+      returning = Enum.join(List.wrap(returned) ++ [~s|old AS "__old"|], ", ")
+
+      gate <>
+        ~s|"__fpo" AS (#{dml} AND NOT (SELECT conflict FROM "__conflict") RETURNING #{returning}), | <>
+        leftovers_cte(resource, qtable, ~s|"__fpo"|, range) <> " " <> select
+    end
+  end
+
+  # The only in-place change closes the knowledge period. Compute atomic
+  # expressions against the original row in the same UPDATE, then insert
+  # the corrected portion and surviving pieces from its RETURNING output.
+  defp version_ctes(resource, kind, table, alias_token, dml, range, known, cutoff, returned) do
+    cols = Enum.map(stored_columns(resource), &quote_name/1)
+    period = quote_name(source_col(resource, temporal_attribute(resource)))
+    fields = Enum.join(cols, ", ")
+    current = "#{alias_token}.#{known}"
+    next = "tstzrange(#{cutoff},NULL)"
+
+    {assignments, tail} =
+      if kind == :update_all do
+        start = find_top_level(dml, " SET ") + 5
+
+        finish =
+          [find_top_level(dml, " FROM "), find_top_level(dml, " WHERE ")]
+          |> Enum.reject(&is_nil/1)
+          |> Enum.min()
+
+        changes =
+          binary_part(dml, start, finish - start)
+          |> split_top_level(", ")
+          |> Map.new(fn expr ->
+            [name, value] = String.split(expr, " = ", parts: 2)
+            {name, value}
+          end)
+
+        {changes, drop(dml, finish)}
+      else
+        {%{},
+         drop(dml, byte_size("DELETE FROM #{table} AS #{alias_token}"))
+         |> String.replace_prefix(" USING ", " FROM ")}
+      end
+
+    projected =
+      Enum.map_join(cols, ", ", fn col ->
+        # A bare parameter in RETURNING defaults to text. Supply the same
+        # type context as the destination column in the original UPDATE.
+        expr =
+          cond do
+            col == known -> next
+            value = assignments[col] -> "CASE WHEN true THEN #{value} ELSE old.#{col} END"
+            true -> "old.#{col}"
+          end
+
+        "#{expr} AS #{col}"
+      end)
+
+    # Force an invalid range on an equal or earlier replay rather than
+    # silently admitting an empty knowledge interval.
+    close =
+      "tstzrange(lower(#{current}), CASE WHEN #{cutoff} > lower(#{current}) THEN #{cutoff} ELSE '-infinity'::timestamptz END)"
+
+    closed =
+      ~s|"__closed" AS (UPDATE #{table} AS #{alias_token} SET #{known} = #{close}#{tail} AND NOT (SELECT conflict FROM "__conflict") RETURNING old AS "__old", #{projected}), |
+
+    carry =
+      Enum.map_join(cols, ", ", fn
+        ^period -> "l.r"
+        ^known -> next
+        col -> ~s|(f."__old").#{col}|
+      end)
+
+    left =
+      ~s|"__pieces" AS (INSERT INTO #{table} (#{fields}) OVERRIDING SYSTEM VALUE SELECT #{carry} FROM "__closed" f, unnest(multirange((f."__old").#{period}) - multirange(#{range})) AS l(r)), |
+
+    result =
+      case kind do
+        :update_all ->
+          ~s|INSERT INTO #{table} AS #{alias_token} (#{fields}) OVERRIDING SYSTEM VALUE SELECT #{fields} FROM "__closed" RETURNING #{returned || "1"}|
+
+        :delete_all ->
+          ~s|SELECT #{returned || "1"} FROM (SELECT (f."__old").* FROM "__closed" f) AS #{alias_token}|
+      end
+
+    closed <> left <> ~s|"__fpo" AS (#{result})|
   end
 
   # `"__cand"` is the versions `matched` (a `FROM ... WHERE ...`) finds in the snapshot, and

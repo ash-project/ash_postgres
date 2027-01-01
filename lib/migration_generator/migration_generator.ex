@@ -4005,8 +4005,14 @@ defmodule AshPostgres.MigrationGenerator do
           strategy: strategy,
           attribute: attribute && to_string(attribute)
         }
+        |> put_knowledge_attribute(AshPostgres.Temporal.knowledge_attribute(resource))
     end
   end
+
+  defp put_knowledge_attribute(temporal, nil), do: temporal
+
+  defp put_knowledge_attribute(temporal, name),
+    do: Map.put(temporal, :knowledge_attribute, to_string(name))
 
   defp attributes(resource, table) do
     repo = AshPostgres.DataLayer.Info.repo(resource, :mutate)
@@ -4179,7 +4185,10 @@ defmodule AshPostgres.MigrationGenerator do
     case Map.get(relationship, :temporal_keys) do
       {source, destination} when not is_nil(source) and not is_nil(destination) ->
         # Stored as a list (not a tuple) so it survives snapshot JSON round-trips.
-        Map.put(reference, :temporal_period, [to_string(source), to_string(destination)])
+        if !(AshPostgres.Temporal.knowledge_attribute(relationship.source) ||
+               AshPostgres.Temporal.knowledge_attribute(relationship.destination)) do
+          Map.put(reference, :temporal_period, [to_string(source), to_string(destination)])
+        end
 
       {_, _} ->
         nil
@@ -4579,6 +4588,7 @@ defmodule AshPostgres.MigrationGenerator do
       strategy: maybe_to_atom(temporal[:strategy] || temporal["strategy"]),
       attribute: temporal[:attribute] || temporal["attribute"]
     }
+    |> put_knowledge_attribute(temporal[:knowledge_attribute] || temporal["knowledge_attribute"])
   end
 
   defp load_check_constraints(constraints, snapshot_base_filter) do
